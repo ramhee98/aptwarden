@@ -363,7 +363,9 @@ def cmd_hosts_check(args, cfg: config.Config) -> int:
         if r.facts.get("unattended_upgrade_periodic", "0") not in ("", "0"):
             notes.append("unattended-upgrades active")
         suites = r.apt_suites()
-        if suites is None:
+        if unreadable := r.facts.get("apt_sources_unreadable"):
+            notes.append(f"apt sources NOT readable without root: {unreadable} (chmod 644)")
+        elif suites is None:
             notes.append("apt sources unknown")
         elif (r.distro, r.codename) != ("debian", "sid") \
                 and f"{r.codename}-security" not in suites:

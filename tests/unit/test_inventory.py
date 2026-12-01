@@ -236,3 +236,19 @@ def test_support_note(codename, today, expected):
                         facts=parse_distro_info(UBUNTU_CSV, codename), distro="ubuntu",
                         os_version=version)
     assert support_note(inv, date.fromisoformat(today)) == expected
+
+
+def test_collect_unreadable_sources():
+    from aptwarden.inventory import unreadable_sources
+    from aptwarden.runner import host_notes
+
+    warning = "W: Unable to read /etc/apt/sources.list - open (13: Permission denied)\n"
+    assert unreadable_sources(warning) == ["/etc/apt/sources.list"]
+    assert unreadable_sources("W: Unable to read \x1b[31m - open\n") == []
+    cmds = debian_host_commands(apt_suites=())
+    cmds[("apt-get", "indextargets", f"--format={APT_TARGETS_FORMAT}")] = (0, "", warning)
+    inv = collect(FakeTransport("web01", cmds))
+    assert inv.facts["apt_sources_unreadable"] == "/etc/apt/sources.list"
+    note, = [n for n in host_notes(inv) if "apt cannot read" in n]
+    assert note.startswith("apt cannot read /etc/apt/sources.list without root, so aptwarden "
+                           "sees none of its repositories")

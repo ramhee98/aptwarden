@@ -136,6 +136,23 @@ def parse_apt_suites(text: str, distro: str = "debian") -> list[str]:
     return sorted(suites)
 
 
+# apt only warns when it cannot read a sources file (e.g. sources.list with mode 0600) and
+# goes on without its repositories: then it offers no updates at all.
+_UNREADABLE = re.compile(r"^[WE]: Unable to read (\S+) - ", re.MULTILINE)
+
+
+def unreadable_sources(text: str) -> list[str]:
+    """The apt sources files apt could not read, from its warnings."""
+    return sorted({m.group(1) for m in _UNREADABLE.finditer(text)
+                   if _SUITE.fullmatch(m.group(1).lstrip("/"))})
+
+
+def unreadable_note(files: list[str]) -> str:
+    return (f"apt cannot read {', '.join(files)} without root, so aptwarden sees none of "
+            "its repositories and no updates from them: make it readable (chmod 644; "
+            "repository credentials belong in /etc/apt/auth.conf.d)")
+
+
 def parse_distro_info(text: str, codename: str) -> dict[str, str]:
     """End of standard support (``support_end``, the server date for LTS releases)
     and of Ubuntu Pro's ESM (``esm_end``) for a release, from distro-info's CSV.
@@ -214,6 +231,8 @@ def collect(transport: Transport) -> HostInventory:
         facts = parse_facts(facts_result.stdout) if facts_result.ok else {}
         targets = transport.run(["apt-get", "indextargets", f"--format={APT_TARGETS_FORMAT}"])
         suites = parse_apt_suites(targets.stdout, distro) if targets.ok else []
+        if unreadable := unreadable_sources(targets.stderr):
+            facts["apt_sources_unreadable"] = " ".join(unreadable)
         # no suites at all means apt could not tell (e.g. too old): then nothing is checked
         if suites:
             facts["apt_suites"] = " ".join(suites)

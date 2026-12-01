@@ -3,6 +3,22 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Fixes
+
+- **Unreadable apt sources are no longer an all-clear.** aptwarden reads apt's view as
+  the SSH user. With a sources file it cannot read (e.g. `/etc/apt/sources.list` mode
+  0600), apt only warns and offers no updates from it, so a release-updates run
+  reported `nothing-to-do (no pending updates in trixie)` for a host with 70 pending
+  updates, and vulnerability patches were skipped as "nothing newer". Patch runs in
+  both scopes now abort with `apt cannot read /etc/apt/sources.list without root …`;
+  the report and status page show the same note, and `hosts check` notes `apt sources
+  NOT readable without root`. Fix it on the host with `chmod 644`.
+- **Release updates need the release's repositories.** A `patch_scope: release` run
+  aborts when apt sees no repository of the host's own release at all, instead of
+  reporting nothing to do.
+
 ## 0.11.0 (2026-12-01)
 
 ### Upgrade notes

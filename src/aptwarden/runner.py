@@ -97,6 +97,8 @@ def host_notes(inv: HostInventory, findings: list[Finding] | None = None) -> lis
         packages = len({f.source_package for f in found})
         notes.append(f"apt sources lack {repos}: {len(found)} fixable vulnerabilities in "
                      f"{packages} packages cannot be installed until it is added")
+    if unreadable := inv.facts.get("apt_sources_unreadable"):
+        notes.append(inventory.unreadable_note(unreadable.split()))
     if note := inventory.support_note(inv):
         notes.append(note)
     if inv.facts.get("reboot_required") == "yes":

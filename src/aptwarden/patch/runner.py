@@ -25,6 +25,8 @@ from aptwarden.inventory import (
     InventoryError,
     parse_dpkg_query,
     parse_os_release,
+    unreadable_note,
+    unreadable_sources,
 )
 from aptwarden.log import safe
 from aptwarden.models import Finding, HostInventory
@@ -305,8 +307,15 @@ class PatchRunner:
 
         result.stage = "plan"
         self._helper(t, host, "update", timeout=600).check()
+        # Everything below reads apt's view without root. If apt cannot read a sources
+        # file it only warns and offers nothing from it, which would look like "no
+        # updates" (or "nothing newer").
+        policy_out = t.run(["apt-cache", "policy"]).check()
+        if unreadable := unreadable_sources(policy_out.stderr + "\n" + policy_out.stdout):
+            raise PatchAbort(unreadable_note(unreadable))
         if release:
-            items, approved_new = self._plan_release(result, inv, findings, t)
+            items, approved_new = self._plan_release(
+                result, inv, findings, t, apt.parse_package_files(policy_out.stdout))
         else:
             self._plan_security(items, inv, t)
             approved_new = tuple(policy["allow_new_packages"])
@@ -422,12 +431,19 @@ class PatchRunner:
                             inv.codename, distro=inv.distro)
 
     def _plan_release(self, result: HostPatchResult, inv: HostInventory,
-                      findings: list[Finding], t: Transport
+                      findings: list[Finding], t: Transport,
+                      files: dict[str, dict[str, str]]
                       ) -> tuple[list[planner.PlanItem], dict[str, str]]:
         """Every pending update of the host's own release, and the new packages they
         need ({name: version}). All of it is read without privileges: apt's own
         upgrade simulation (it keeps held and pinned packages and Ubuntu's phased
-        updates back, and never removes anything), then where each version comes from."""
+        updates back, and never removes anything), then where each version comes from.
+        ``files`` is the Release data of the package files (``apt-cache policy``)."""
+        # Without the release's own repositories "nothing to do" would be a false all-clear
+        # (sources missing, or their lists never downloaded): refuse instead.
+        if not any(apt.own_release(f, inv.distro, inv.codename) for f in files.values()):
+            raise PatchAbort(f"apt sees no repository of {inv.codename} itself on the host "
+                             "(sources missing, or their package lists never downloaded)")
         # --no-install-recommends like the helper, so the plan is what it would install
         out = t.run(["apt-get", "-s", "-q", "--with-new-pkgs", "--no-install-recommends",
                      "upgrade"], timeout=600)
@@ -448,7 +464,6 @@ class PatchRunner:
                                 + ", ".join(upgrade.kept_back))
         if not names:
             return [], {}
-        files = apt.parse_package_files(t.run(["apt-cache", "policy"]).check().stdout)
         table = apt.parse_version_table(
             t.run(["apt-cache", "policy", *sorted(names)]).check().stdout)
         specs = [f"{n}={v}" for n, (_, v) in upgrade.upgrades.items()]

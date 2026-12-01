@@ -83,6 +83,15 @@ Only the suite names are compared, so a local mirror counts as long as it keeps 
 Before the first `apt update` on a host, apt knows only the names written in its
 sources; an alias like `stable-security` there is not resolved to the codename.
 
+**The sources must be readable without root.** aptwarden reads apt's view as the SSH
+user. If a sources file is not readable for it (e.g. `/etc/apt/sources.list` with mode
+0600), apt only warns and sees none of that file's repositories, so the host would look
+as if it had no updates. aptwarden notices apt's warning: the report and the status
+page show `apt cannot read /etc/apt/sources.list without root …`, `hosts check` notes
+`apt sources NOT readable without root`, and a patch run (both scopes) is `aborted`
+before anything changes. Make the file readable with `chmod 644`; repository
+credentials belong in `/etc/apt/auth.conf.d`, not in the sources.
+
 ### Ubuntu hosts
 
 Ubuntu hosts are scanned and patched like Debian hosts. The differences:
@@ -488,6 +497,9 @@ hosts:
       patch_scope: release
 ```
 
+- **apt must see the release.** The run is `aborted` if apt, without root, sees no
+  repository of the host's release at all (sources missing or not readable, lists
+  never downloaded), instead of reporting nothing to do.
 - **A snapshot is required.** The configuration is refused for a `patch` host without
   a snapshot provider; `allow_without_snapshot` does not apply. Healthchecks are
   required as always. This also keeps PVE nodes out, which cannot snapshot themselves.

@@ -975,3 +975,38 @@ def test_security_scope_still_checks_the_release(state):
     result, _ = run(state, h)
     assert result.status == "rolled-back"
     assert "the install changed the release" in result.reason
+
+
+UNREADABLE = "W: Unable to read /etc/apt/sources.list - open (13: Permission denied)\n"
+
+
+class UnreadableSources(ScriptedTransport):
+    """apt as the SSH user cannot read sources.list: it warns and sees no repository."""
+
+    def run(self, argv, timeout=None):
+        r = super().run(argv, timeout)
+        if argv[:1] in (["apt-cache"], ["apt-get"]):
+            return CommandResult(r.argv, r.returncode, r.stdout, r.stderr + UNREADABLE)
+        return r
+
+
+@pytest.mark.parametrize("scope", ["security", "release"])
+def test_unreadable_sources_abort_instead_of_nothing_to_do(state, scope):
+    h = release_host()
+    cfg = release_config() if scope == "release" else host_config()
+    runner = PatchRunner(state, [], sleep=lambda s: None)
+    provider = FakeProvider(h)
+    result = runner.run(cfg, inventory(h), [finding()], "20261022T020000Z-0002",
+                        UnreadableSources(h), provider)
+    assert result.status == "aborted"
+    assert result.reason.startswith("apt cannot read /etc/apt/sources.list without root")
+    assert not provider.snaps and not helper_calls(h, "simulate")
+
+
+def test_release_needs_the_release_repositories(state):
+    h = release_host(package_files="Package files:\n 100 /var/lib/dpkg/status\n"
+                                   "     release a=now\n")
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "aborted"
+    assert result.reason.startswith("apt sees no repository of trixie itself on the host")
+    assert not provider.snaps
