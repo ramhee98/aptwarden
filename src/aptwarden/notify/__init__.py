@@ -119,9 +119,10 @@ def _sorted(findings: list[Finding]) -> list[Finding]:
 def _patch_lines(p, packages: bool = False) -> list[str]:
     lines = [f"{p.host}: {p.status}" + (f" ({p.reason})" if p.reason else "")]
     for item in p.items:
+        fixes = (f"{len(item['vulns'])} vulnerabilities, {item['severity']}" if item["vulns"]
+                 else "release update")
         lines.append(f"  {item['source_package']} {item['installed']} -> "
-                     f"{item['target_source_version']}  ({len(item['vulns'])} vulnerabilities, "
-                     f"{item['severity']})")
+                     f"{item['target_source_version']}  ({fixes})")
         if packages:
             lines += [f"      {b} -> {v}" for b, v in sorted(item["targets"].items())]
     for item in p.skipped_items:

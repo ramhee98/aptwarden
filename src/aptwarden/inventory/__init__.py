@@ -30,6 +30,9 @@ _NAME = re.compile(r"[a-z0-9][a-z0-9+._-]*(:[a-z0-9-]+)?")
 _SOURCE = re.compile(r"([a-z0-9][a-z0-9+._-]*)?")
 _VERSION = re.compile(r"[A-Za-z0-9.+~:-]+")
 _ARCH = re.compile(r"[a-z0-9-]+")
+# for other modules that parse package names and versions from a host
+PACKAGE_NAME = _NAME
+PACKAGE_VERSION = _VERSION
 _STATUS = re.compile(r"[a-zA-Z ]{2,3}")
 
 # The host's configured package indexes, as apt itself sees them: one-line and deb822

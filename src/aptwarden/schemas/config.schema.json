@@ -664,6 +664,13 @@
         "allow_without_snapshot": {
           "type": "boolean"
         },
+        "patch_scope": {
+          "description": "security: only packages that fix vulnerabilities; release: all pending updates of the host's own release (e.g. point releases), needs a snapshot provider",
+          "enum": [
+            "security",
+            "release"
+          ]
+        },
         "allow_extra_upgrades": {
           "description": "Allow upgrades of packages outside the plan pulled in as dependencies",
           "type": "boolean"

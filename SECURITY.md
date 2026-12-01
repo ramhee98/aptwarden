@@ -23,11 +23,20 @@ as a safety net.
 | **Central host** (aptwarden user, `/etc/aptwarden`) | everything below: SSH key, Proxmox token, SMTP credentials, configuration | An attacker can upgrade, restart, reboot or roll back every patch host, and snapshot and roll back every guest in the Proxmox pool. Protect it like a configuration management server. |
 | **Configuration** | targets of healthchecks, URLs of data sources, hosts, policies | Writable only by root. It is trusted like code, see [Configuration](#configuration). |
 | **Target hosts** | their own package list and service state | A host can lie about its packages, so its report is wrong. It cannot run code on the central host: output is parsed, never executed. A hostile web service on it is handled by the healthcheck redirect rules. |
-| **Root helper** on target hosts | the only thing sudo allows | Fixed subcommands. Arguments are validated as `package=version`. `install` simulates first and installs only if apt would install exactly the named packages and versions and remove nothing. Simulation and install are two apt runs, so the central host also compares the installed packages before and after and rolls back any other change. `pin` writes only its own file in `/etc/apt/preferences.d`, with priority -1 for the named versions: it can keep a version out but never force one in. Package maintainer scripts still run as root, so the trust in the host's apt sources stays as it is. The central host cannot install or replace the helper, see [Distributing the helper](#distributing-the-helper). |
+| **Root helper** on target hosts | the only thing sudo allows | Fixed subcommands. Arguments are validated as `package=version`. `install` simulates first and installs only if apt would install exactly the named packages and versions and remove nothing. Simulation and install are two apt runs, so the central host also compares the installed packages before and after and rolls back any other change. `pin` writes only its own file in `/etc/apt/preferences.d`, with priority -1 for the named versions: it can keep a version out but never force one in. Package maintainer scripts still run as root, so the trust in the host's apt sources stays as it is. Release updates (`patch_scope: release`) use the same `install`, so they need no other helper privileges. The central host cannot install or replace the helper, see [Distributing the helper](#distributing-the-helper). |
 | **Proxmox API** | snapshots and rollbacks of the pool's guests | The certificate fingerprint is pinned. The token is limited to one pool and four privileges, see [Minimum privileges](#minimum-privileges). |
 | **Data sources** (Debian tracker, OSV, NVD, CISA KEV) | vulnerability data | Bad data causes wrong reports and wrong patch selection, but cannot run code. Responses are limited in size (256 MiB received and 256 MiB decompressed, read in blocks), and only `http(s)` URLs are used. Only fixed versions from the host's own apt sources are ever installed. |
 | **Definitions repository** | overriding source data (`not-affected`, `block`, `auto-patch`) | Only tags signed by a key in `allowed_signers` are accepted, never older than the accepted commit. The archive is read with limits: 32 MiB, 5000 entries, 256 KiB per file, 16 MiB in total. No symlinks, no YAML aliases. A stolen signing key can hide vulnerabilities or block fixes, so keep it offline. |
 | **Status page web server** | serving the status page | The central host pushes `index.html` and `status.json` with a key that `rrsync -wo` limits to writing into one directory. A compromised central host can therefore put any file there, served under `/aptwarden/` with a CSP that blocks scripts, but cannot read or write anything else. The web server has no access to the central host. The page lists open vulnerabilities, so serve it LAN-only with a password. |
+
+**Release updates and other repositories:** with `patch_scope: release`, aptwarden
+installs only versions that every offering repository's Release data marks as the
+host's own release (`o=Debian` and the codename, or `o=Ubuntu` and the suite). Those
+fields are written by whoever runs a repository, so a third-party repository configured
+on the host could claim them, as it can for unattended-upgrades' origin patterns. Its
+signing key is already trusted for root by apt; limit such repositories with apt
+pinning (see the README's local repository example) so they can only serve their own
+packages.
 
 **Out of scope:** an attacker who is already root on the central host, a malicious
 Debian or Ubuntu mirror (apt's signature checks apply) and denial of service by the configured
@@ -163,6 +172,7 @@ Safe defaults and the settings that weaken them:
 | `policy.modes` | `[report]` | `patch` per host |
 | `policy.auto_patch_severities` | `[critical, high]` | more severities |
 | `policy.allow_without_snapshot` | `false` | `true`: patching without a way back |
+| `policy.patch_scope` | `security` | `release`: every pending update of the host's own release, not only vulnerability fixes. Larger transactions; refused without a snapshot provider |
 | `policy.allow_extra_upgrades`, `allow_new_packages` | `false` | `true`: upgrades outside the plan |
 | `policy.rollback` | `auto` | `manual` keeps a failed state and alerts instead |
 | `policy.reboot` | `never` | `if-required` |

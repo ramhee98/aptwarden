@@ -18,7 +18,14 @@ from dataclasses import asdict, dataclass, field
 from aptwarden import health
 from aptwarden.config import HostConfig, parse_duration
 from aptwarden.definitions import Definition
-from aptwarden.inventory import DPKG_FORMAT, InventoryError, parse_dpkg_query
+from aptwarden.inventory import (
+    DPKG_FORMAT,
+    PACKAGE_NAME,
+    PACKAGE_VERSION,
+    InventoryError,
+    parse_dpkg_query,
+    parse_os_release,
+)
 from aptwarden.log import safe
 from aptwarden.models import Finding, HostInventory
 from aptwarden.patch import apt, planner
@@ -164,6 +171,7 @@ class HostPatchResult:
     repeated: bool = False  # same status and reason as the host's previous patch run
     started_at: str = field(default_factory=utcnow)
     finished_at: str = ""
+    scope: str = "security"  # policy.patch_scope: security | release
 
     @property
     def alert(self) -> bool:
@@ -256,14 +264,22 @@ class PatchRunner:
     def _run(self, result: HostPatchResult, host: HostConfig, inv: HostInventory,
              findings: list[Finding], t: Transport, provider: SnapshotProvider) -> None:
         policy = host.policy
-        if policy.get("severity_override"):
-            result.notes.append("manual severity override: auto-patch "
-                                + ", ".join(policy["auto_patch_severities"]))
-        items = planner.group(planner.select(findings, policy))
-        if not items:
-            result.status = "nothing-to-do"
-            result.reason = policy_skip_reason(findings, policy)
-            return
+        release = policy.get("patch_scope", "security") == "release"
+        result.scope = "release" if release else "security"
+        items: list[planner.PlanItem] = []
+        if release:
+            if policy.get("severity_override"):
+                result.notes.append("severity override ignored: patch_scope release installs "
+                                    "every pending update of the release")
+        else:
+            if policy.get("severity_override"):
+                result.notes.append("manual severity override: auto-patch "
+                                    + ", ".join(policy["auto_patch_severities"]))
+            items = planner.group(planner.select(findings, policy))
+            if not items:
+                result.status = "nothing-to-do"
+                result.reason = policy_skip_reason(findings, policy)
+                return
 
         result.stage = "preflight"
         r = self._helper(t, host, "version", timeout=30)
@@ -272,9 +288,16 @@ class PatchRunner:
         if not result.dry_run and not host.healthchecks:
             raise PatchAbort("no healthchecks configured; auto-patching requires them")
         snapshots = not isinstance(provider, NoSnapshots)
+        if release and not snapshots:
+            raise PatchAbort("patch_scope release needs a snapshot provider "
+                             "(allow_without_snapshot does not apply to it)")
         if not snapshots and not policy["allow_without_snapshot"]:
             raise PatchAbort("no snapshot provider; set policy.allow_without_snapshot to patch "
                              "without a safety net")
+        if release and inv.os_id not in ("debian", "ubuntu"):
+            raise PatchAbort(f"patch_scope release supports Debian and Ubuntu themselves, not "
+                             f"{inv.os_id or 'this distribution'}: its own repositories are "
+                             "not known")
         if snapshots and (problems := provider.check()):
             raise PatchAbort("; ".join(problems))
         if snapshots and (problem := guest_problem(t, provider)):
@@ -282,34 +305,40 @@ class PatchRunner:
 
         result.stage = "plan"
         self._helper(t, host, "update", timeout=600).check()
-        binaries = sorted({b for i in items for b in i.binaries})
-        candidates = apt.parse_policy(t.run(["apt-cache", "policy", *binaries]).check().stdout)
-        installed = {p.name: p.version for p in inv.packages}
-        specs = [f"{apt.base_name(b)}={c}" for b, c in candidates.items() if c]
-        sources = planner.parse_show(
-            t.run(["apt-cache", "show", "--no-all-versions", *specs]).stdout) if specs else {}
-        for item in items:
-            planner.resolve(item, candidates, installed, sources, self.definitions,
-                            inv.codename, distro=inv.distro)
+        if release:
+            items, approved_new = self._plan_release(result, inv, findings, t)
+        else:
+            self._plan_security(items, inv, t)
+            approved_new = tuple(policy["allow_new_packages"])
         active = [i for i in items if not i.skipped]
         result.items = [i.to_dict() for i in active]
         result.skipped_items = [i.to_dict() for i in items if i.skipped]
         if not active:
             result.status = "nothing-to-do"
-            result.reason = "; ".join(f"{i.source_package}: {i.skipped}" for i in items)
+            result.reason = ("; ".join(f"{i.source_package}: {i.skipped}" for i in items)
+                             or f"no pending updates in {inv.codename}")
             return
+        targets = {b: v for i in active for b, v in i.targets.items()
+                   if not release or apt.base_name(b) not in approved_new}
+        count = len(targets) + (len(approved_new) if release else 0)
+        if count > planner.HELPER_MAX_PACKAGES:
+            raise PatchAbort(f"{count} packages are more than the helper takes in one run "
+                             f"({planner.HELPER_MAX_PACKAGES}); upgrade this host once by hand")
 
         result.stage = "simulate"
-        targets = {b: v for i in active for b, v in i.targets.items()}
         args = [f"{b}={v}" for b, v in sorted(targets.items())]
+        if release:  # named too, so the helper accepts them as part of the transaction
+            args += [f"{b}={v}" for b, v in sorted(approved_new.items())]
         sim_out = self._helper(t, host, "simulate", *args, timeout=600)
         sim = apt.parse_simulation(sim_out.stdout + "\n" + sim_out.stderr)
         if sim_out.returncode != 0 and not sim.errors:
             sim.errors.append((sim_out.stderr or sim_out.stdout).strip()[-500:] or "apt failed")
         planned = {apt.base_name(b): v for b, v in targets.items()}
         result.problems = apt.check_simulation(
-            sim, planned, allow_extra_upgrades=policy["allow_extra_upgrades"],
-            allow_new_packages=tuple(policy["allow_new_packages"]))
+            sim, planned,
+            # the release plan already is every upgrade apt offers from the release
+            allow_extra_upgrades=policy["allow_extra_upgrades"] and not release,
+            allow_new_packages=approved_new)
         for name, (old, new) in sim.upgrades.items():
             if name not in planned:
                 result.notes.append(f"dependency upgrade {name} {old} -> {new}")
@@ -317,14 +346,14 @@ class PatchRunner:
             raise PatchAbort("simulation: " + "; ".join(result.problems))
         # The helper installs only what it is given explicitly, so the extra upgrades and new
         # packages the policy allowed are named with the version from the simulation.
-        install_args = args + apt.allowed_extras(sim, planned)
+        install_args = list(dict.fromkeys(args + apt.allowed_extras(sim, planned)))
 
         if result.dry_run:
             result.health_before = [str(c) for c in health.run_all(host.healthchecks, t)]
             if not host.healthchecks:
                 result.notes.append("no healthchecks configured: a real run would abort")
             result.status = "dry-run"
-            result.reason = f"would upgrade {len(targets)} packages"
+            result.reason = f"would upgrade {len(targets)} packages" + self._scope_note(result)
             return
 
         result.stage = "preflight-health"
@@ -335,13 +364,15 @@ class PatchRunner:
                              + "; ".join(str(c) for c in before if not c.ok))
         # compared with the packages after the install, see _verify
         packages_before = self._installed(t)
+        release_before = self._os_release(t)
 
         ref = None
         if snapshots:
             result.stage = "snapshot"
             name = snapshot_name(result.run_id)
-            ref = provider.create(name, f"aptwarden {result.run_id}: "
-                                  + ", ".join(i.source_package for i in active)[:200])
+            what = (f"release updates ({len(install_args)} packages)" if release
+                    else ", ".join(i.source_package for i in active))
+            ref = provider.create(name, f"aptwarden {result.run_id}: " + what[:200])
             self.state.add_snapshot(ref.provider, ref.target, ref.name, host.name, result.run_id)
             result.snapshot = asdict(ref)
 
@@ -354,7 +385,8 @@ class PatchRunner:
         if out.returncode != 0:
             raise TransportError("apt-get install failed: "
                                  + (out.stderr or out.stdout).strip()[-800:])
-        self._verify(t, targets, install_args, packages_before)
+        self._verify(t, targets, install_args, packages_before, inv.arch)
+        self._verify_release(t, release_before)
 
         result.stage = "restart"
         self._restart(result, host, t)
@@ -364,10 +396,85 @@ class PatchRunner:
         result.health_after = [str(c) for c in after]
         if all(c.ok for c in after):
             result.status = "patched"
-            result.reason = f"upgraded {len(targets)} packages"
+            result.reason = f"upgraded {len(targets)} packages" + self._scope_note(result)
             return
         failed = "; ".join(str(c) for c in after if not c.ok)
         self._after_failure(result, host, t, provider, ref, f"healthchecks failed: {failed}")
+
+    @staticmethod
+    def _scope_note(result: HostPatchResult) -> str:
+        if result.scope != "release":
+            return ""
+        held = len(result.skipped_items)
+        return " (release updates" + (f", {held} held back" if held else "") + ")"
+
+    def _plan_security(self, items: list[planner.PlanItem], inv: HostInventory,
+                       t: Transport) -> None:
+        """Resolve the vulnerability plan against the host's apt candidates."""
+        binaries = sorted({b for i in items for b in i.binaries})
+        candidates = apt.parse_policy(t.run(["apt-cache", "policy", *binaries]).check().stdout)
+        installed = {p.name: p.version for p in inv.packages}
+        specs = [f"{apt.base_name(b)}={c}" for b, c in candidates.items() if c]
+        sources = planner.parse_show(
+            t.run(["apt-cache", "show", "--no-all-versions", *specs]).stdout) if specs else {}
+        for item in items:
+            planner.resolve(item, candidates, installed, sources, self.definitions,
+                            inv.codename, distro=inv.distro)
+
+    def _plan_release(self, result: HostPatchResult, inv: HostInventory,
+                      findings: list[Finding], t: Transport
+                      ) -> tuple[list[planner.PlanItem], dict[str, str]]:
+        """Every pending update of the host's own release, and the new packages they
+        need ({name: version}). All of it is read without privileges: apt's own
+        upgrade simulation (it keeps held and pinned packages and Ubuntu's phased
+        updates back, and never removes anything), then where each version comes from."""
+        # --no-install-recommends like the helper, so the plan is what it would install
+        out = t.run(["apt-get", "-s", "-q", "--with-new-pkgs", "--no-install-recommends",
+                     "upgrade"], timeout=600)
+        upgrade = apt.parse_simulation(out.stdout + "\n" + out.stderr, keep_arch=True)
+        if out.returncode != 0 or upgrade.errors or upgrade.removals:
+            reason = "; ".join(upgrade.errors + [f"would remove {r}" for r in upgrade.removals])
+            raise PatchAbort("apt upgrade simulation failed: "
+                             + (reason or (out.stderr or out.stdout).strip()[-500:]
+                                or f"exit status {out.returncode}"))
+        names = list(upgrade.upgrades) + list(upgrade.new)
+        for name in names:  # the host may lie: only what dpkg itself would accept
+            version = upgrade.upgrades[name][1] if name in upgrade.upgrades \
+                else upgrade.new[name]
+            if not (PACKAGE_NAME.fullmatch(name) and PACKAGE_VERSION.fullmatch(version)):
+                raise PatchAbort(f"invalid package in apt's upgrade simulation: {name} {version}")
+        if upgrade.kept_back:
+            result.notes.append("kept back by apt (held, pinned, phased or needs a removal): "
+                                + ", ".join(upgrade.kept_back))
+        if not names:
+            return [], {}
+        files = apt.parse_package_files(t.run(["apt-cache", "policy"]).check().stdout)
+        table = apt.parse_version_table(
+            t.run(["apt-cache", "policy", *sorted(names)]).check().stdout)
+        specs = [f"{n}={v}" for n, (_, v) in upgrade.upgrades.items()]
+        specs += [f"{n}={v}" for n, v in upgrade.new.items()]
+        sources = planner.parse_show(
+            t.run(["apt-cache", "show", "--no-all-versions", *sorted(specs)]).stdout)
+        installed = {p.name: (p.source, p.source_version) for p in inv.packages}
+        items = planner.release_items(upgrade, table, files, sources, installed, findings,
+                                      self.definitions, inv.codename, distro=inv.distro)
+        approved_new = {n: v for n, v in upgrade.new.items()
+                        if any(n in i.targets for i in items if not i.skipped)}
+        return items, approved_new
+
+    def _os_release(self, t: Transport) -> tuple[str, str]:
+        """ID and VERSION_CODENAME of the host, to see that a patch did not change them."""
+        osr = parse_os_release(t.run(["cat", "/etc/os-release"]).check().stdout)
+        return osr.get("ID", ""), osr.get("VERSION_CODENAME", "")
+
+    def _verify_release(self, t: Transport, before: tuple[str, str]) -> None:
+        """The host is still the same distribution and release. aptwarden only installs
+        versions from the host's own release, so this is a last guard: a base-files
+        from another release would change it."""
+        after = self._os_release(t)
+        if after != before:
+            raise TransportError(f"the install changed the release: {'/'.join(before)} -> "
+                                 f"{'/'.join(after)}")
 
     def manual_rollback(self, host: HostConfig, t: Transport, provider: SnapshotProvider,
                         ref: SnapshotRef, run_id: str) -> HostPatchResult:
@@ -414,7 +521,7 @@ class PatchRunner:
             raise TransportError(str(e)) from e
 
     def _verify(self, t: Transport, targets: dict[str, str], install_args: list[str],
-                before: dict[str, str]) -> None:
+                before: dict[str, str], arch: str = "") -> None:
         """The targets have their versions, and nothing else changed but what the helper
         was given. The helper checks its own simulation right before installing, but
         apt runs again after it, without a lock in between: package lists or another
@@ -423,7 +530,13 @@ class PatchRunner:
         now = self._installed(t)
 
         def version(packages: dict[str, str], name: str) -> str | None:
-            return packages.get(name, packages.get(apt.base_name(name)))
+            if name in packages:
+                return packages[name]
+            # apt names the native architecture without a qualifier, dpkg-query names
+            # Multi-Arch: same packages with it (libssl3t64:amd64)
+            if ":" not in name and arch and f"{name}:{arch}" in packages:
+                return packages[f"{name}:{arch}"]
+            return packages.get(apt.base_name(name))
 
         wrong = [f"{b} is {version(now, b) or 'missing'}, expected {v}"
                  for b, v in targets.items() if version(now, b) != v]

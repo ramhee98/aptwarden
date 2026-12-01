@@ -1,0 +1,20 @@
+base-files:
+  Installed: 13ubuntu10
+  Candidate: 13ubuntu10.5
+  Version table:
+     13ubuntu10.5 500
+        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+ *** 13ubuntu10 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages
+        100 /var/lib/dpkg/status
+libc6:
+  Installed: 2.39-0ubuntu8.1
+  Candidate: 2.39-0ubuntu8.12
+  Version table:
+     2.39-0ubuntu8.12 500
+        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+        500 http://archive.ubuntu.com/ubuntu noble-security/main amd64 Packages
+ *** 2.39-0ubuntu8.1 100
+        100 /var/lib/dpkg/status
+     2.39-0ubuntu8 500
+        500 http://archive.ubuntu.com/ubuntu noble/main amd64 Packages

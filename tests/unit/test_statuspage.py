@@ -789,3 +789,18 @@ def test_would_patch_cell_names_few_packages():
     three = statuspage.NextPatch("any time", [], "a, b, c (1 high)", ["a", "b", "c"], "1 high")
     assert statuspage._next_cell(three) == (
         'any time<br><span class="muted">would patch: a, b, c (1 high)</span>')
+
+
+def test_release_scope_in_policy_and_preview(make_config):
+    cfg = make_config(hosts=[{"name": "web01", "policy": {"modes": ["patch"],
+                                                          "patch_scope": "release"},
+                              "snapshot": {"provider": "proxmox", "vmid": 139, "type": "lxc"}}],
+                      proxmox={"url": "https://192.0.2.9:8006", "node": "pve",
+                               "token_id": "a@pve!t", "token_file": "t"})
+    host = cfg.hosts[0]
+    assert "all release updates" in statuspage._policy_line(host)
+    assert "auto-patch" not in statuspage._policy_line(host)
+    rec = HostRecord("r1", "web01", "web01", True, None, {"codename": "trixie"}, [], "now", [])
+    nxt = statuspage._next_patch(rec, host, [], datetime(2026, 11, 3, 3, 0, tzinfo=UTC))
+    assert nxt.summary == "all pending updates of trixie (decided at run time)"
+    assert nxt.items == []

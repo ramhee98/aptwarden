@@ -49,6 +49,7 @@ DEFAULTS: dict = {
         "allow_extra_upgrades": False,
         "allow_new_packages": [],
         "enforce_block": "alert",
+        "patch_scope": "security",
     },
     "health": {"grace": "10s", "retries": 6, "interval": "5s", "connect_to": None,
                "redirects": "same-host", "allowed_networks": []},
@@ -360,6 +361,12 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
         if snapshot["provider"] == "proxmox" and "proxmox" not in merged:
             raise ConfigError(f"host {h['name']}: snapshot provider proxmox needs a proxmox "
                               f"section")
+        # Release updates are larger transactions without a vulnerability behind each
+        # package: they never run without a snapshot to roll back to.
+        if policy["patch_scope"] == "release" and "patch" in policy["modes"] \
+                and snapshot["provider"] == "none":
+            raise ConfigError(f"host {h['name']}: policy.patch_scope release needs a snapshot "
+                              f"provider (allow_without_snapshot does not apply to it)")
         health = deep_merge(merged["health"], h.get("health", {}))
         hosts.append(
             HostConfig(

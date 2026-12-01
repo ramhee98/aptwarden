@@ -45,6 +45,38 @@ class Host:
     boots: int = 0
     macs: tuple[str, ...] = ("00:00:00:00:00:00", "BC:24:11:00:00:01")  # lo, eth0
     calls: list[list[str]] = field(default_factory=list)
+    codename: str = "trixie"
+    codename_after_install: str | None = None  # the install changes os-release
+    # patch_scope release: what apt's upgrade simulation adds and where versions come from
+    new_packages: dict[str, str] = field(default_factory=dict)  # newly installed deps
+    kept_back: list[str] = field(default_factory=list)
+    upgrade_fails: str = ""  # stderr of a failing upgrade simulation
+    # (package, version) -> package files offering it; default: trixie main
+    origins: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    package_files: str = ""  # apt-cache policy without arguments; default: TRIXIE_FILES
+
+
+MAIN = "http://deb.debian.org/debian trixie/main amd64 Packages"
+SECURITY = "http://security.debian.org trixie-security/main amd64 Packages"
+BACKPORTS = "http://deb.debian.org/debian trixie-backports/main amd64 Packages"
+VENDOR = "https://download.example.com/linux/debian trixie/stable amd64 Packages"
+TRIXIE_FILES = f"""Package files:
+ 100 /var/lib/dpkg/status
+     release a=now
+ 500 {SECURITY}
+     release v=13,o=Debian,a=stable-security,n=trixie-security,l=Debian-Security,c=main,b=amd64
+     origin security.debian.org
+ 500 {MAIN}
+     release v=13.7,o=Debian,a=stable,n=trixie,l=Debian,c=main,b=amd64
+     origin deb.debian.org
+ 100 {BACKPORTS}
+     release v=13-backports,o=Debian Backports,a=stable-backports,n=trixie-backports,l=Debian Backports,c=main,b=amd64
+     origin deb.debian.org
+ 500 {VENDOR}
+     release o=Example,a=trixie,n=trixie,l=Example,c=stable,b=amd64
+     origin download.example.com
+Pinned packages:
+"""
 
 
 class ScriptedTransport(Transport):
@@ -75,8 +107,9 @@ class ScriptedTransport(Transport):
                 for a in args:
                     name, ver = a.split("=", 1)
                     base = name.split(":")[0]
-                    lines.append(f"Inst {base} [{h.installed[name]}] ({ver} Debian-Security:13 "
-                                 f"[amd64])")
+                    key = name if name in h.installed else f"{name}:amd64"
+                    old = f"[{h.installed[key]}] " if key in h.installed else ""
+                    lines.append(f"Inst {base} {old}({ver} Debian-Security:13 [amd64])")
                 return ok("\n".join(lines) + "\n" + h.extra_sim)
             if cmd == "install":
                 if h.install_refused:
@@ -86,7 +119,11 @@ class ScriptedTransport(Transport):
                     return ok(rc=100, err="E: Sub-process /usr/bin/dpkg returned an error code")
                 for a in args:
                     name, ver = a.split("=", 1)
+                    if name not in h.installed and f"{name}:amd64" in h.installed:
+                        name = f"{name}:amd64"  # dpkg's name of a Multi-Arch: same package
                     h.installed[name] = ver
+                if h.codename_after_install:
+                    h.codename = h.codename_after_install
                 for name, ver in h.install_also.items():
                     if ver is None:
                         h.installed.pop(name, None)
@@ -103,10 +140,41 @@ class ScriptedTransport(Transport):
                 h.boots += 1
                 h.reboot_required = False
                 return ok()
+        if argv == ["apt-cache", "policy"]:
+            return ok(h.package_files or TRIXIE_FILES)
         if argv[:2] == ["apt-cache", "policy"]:
-            return ok("".join(f"{p}:\n  Installed: {h.installed.get(p)}\n"
-                              f"  Candidate: {h.candidates.get(p, '(none)')}\n"
-                              for p in argv[2:]))
+            out = []
+            for p in argv[2:]:
+                inst = h.installed.get(p) or h.installed.get(f"{p}:amd64")
+                cand = h.candidates.get(p) or h.candidates.get(f"{p}:amd64") \
+                    or h.new_packages.get(p)
+                out.append(f"{p}:\n  Installed: {inst or '(none)'}\n"
+                           f"  Candidate: {cand or '(none)'}\n  Version table:\n")
+                if cand and cand != inst:
+                    out.append(f"     {cand} 500\n")
+                    out += [f"        500 {f}\n" for f in h.origins.get((p, cand), [MAIN])]
+                if inst:
+                    out.append(f" *** {inst} 100\n        100 /var/lib/dpkg/status\n")
+            return ok("".join(out))
+        if argv[:2] == ["apt-get", "-s"]:
+            assert argv == ["apt-get", "-s", "-q", "--with-new-pkgs", "--no-install-recommends",
+                            "upgrade"]
+            if h.upgrade_fails:
+                return ok(rc=100, err=h.upgrade_fails)
+            lines = ["NOTE: This is only a simulation!"]
+            if h.kept_back:
+                lines += ["The following packages have been kept back:",
+                          "  " + " ".join(h.kept_back)]
+            for name, cand in sorted(h.candidates.items()):
+                base = name.split(":")[0]
+                if base not in h.kept_back and h.installed.get(name) not in (None, cand):
+                    lines.append(f"Inst {base} [{h.installed[name]}] ({cand} Debian:13.8/stable "
+                                 "[amd64])")
+            lines += [f"Inst {n} ({v} Debian:13.8/stable [amd64])"
+                      for n, v in sorted(h.new_packages.items())]
+            return ok("\n".join(lines) + "\n")
+        if argv == ["cat", "/etc/os-release"]:
+            return ok(f'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME={h.codename}\n')
         if argv[:2] == ["apt-cache", "show"]:
             out = []
             for spec in argv[3:]:
@@ -156,6 +224,7 @@ class FakeProvider(SnapshotProvider):
         if self.fail_rollback:
             raise SnapshotError("rollback task failed")
         self.h.installed = dict(self.snaps[ref.name])
+        self.h.codename = "trixie"
         self.h.healthy = self.healthy_after_rollback
         self.h.boots += 1  # the container restarts
         self.rolled_back.append(ref.name)
@@ -747,3 +816,162 @@ def test_severity_override_patches_medium_and_notes_it(state):
     assert result.status == "patched", result.reason
     assert "manual severity override: auto-patch critical, high, medium" in result.notes
     assert state.patches("web01")[0]["notes"][0].startswith("manual severity override")
+
+
+# --- patch_scope release -------------------------------------------------------------
+
+def release_config(**policy):
+    # the configuration refuses release without a snapshot provider; the tests pass the
+    # provider directly
+    cfg = host_config(policy)
+    cfg.policy["patch_scope"] = "release"
+    return cfg
+
+
+def release_host(**kw) -> Host:
+    h = openssl_host(**kw)
+    h.installed["tzdata"] = "2026c-0+deb13u1"
+    h.candidates["tzdata"] = "2026f-0+deb13u1"
+    h.sources["tzdata"] = "tzdata"
+    return h
+
+
+def test_release_updates_everything_from_the_release(state):
+    h = release_host()
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "patched", result.reason
+    assert result.scope == "release"
+    assert result.reason == "upgraded 3 packages (release updates)"
+    assert h.installed == {"openssl": "3.5.7-1", "libssl3t64:amd64": "3.5.7-1",
+                           "tzdata": "2026f-0+deb13u1"}
+    install, = helper_calls(h, "install")
+    assert install[4:] == ["libssl3t64=3.5.7-1", "openssl=3.5.7-1", "tzdata=2026f-0+deb13u1"]
+    assert [i["source_package"] for i in result.items] == ["openssl", "tzdata"]
+    assert provider.snaps
+
+
+def test_release_items_keep_the_vulnerabilities(state):
+    h = release_host()
+    result, _ = run(state, h, cfg=release_config())  # with the openssl finding
+    openssl = next(i for i in result.items if i["source_package"] == "openssl")
+    assert openssl["vulns"] == ["CVE-2026-1"] and openssl["severity"] == "critical"
+
+
+def test_release_dry_run(state):
+    h = release_host()
+    result, provider = run(state, h, cfg=release_config(), findings=[], dry_run=True)
+    assert result.status == "dry-run"
+    assert result.reason == "would upgrade 3 packages (release updates)"
+    assert not helper_calls(h, "install") and not provider.snaps
+
+
+def test_release_nothing_pending(state):
+    h = openssl_host()
+    h.candidates = dict(h.installed)
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "nothing-to-do"
+    assert result.reason == "no pending updates in trixie"
+    assert helper_calls(h, "update") and not provider.snaps
+
+
+def test_release_holds_back_foreign_versions(state):
+    h = release_host()
+    h.origins[("tzdata", "2026f-0+deb13u1")] = [BACKPORTS]
+    h.kept_back = ["docker-ce"]
+    result, _ = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "patched", result.reason
+    assert result.reason == "upgraded 2 packages (release updates, 1 held back)"
+    held, = result.skipped_items
+    assert held["source_package"] == "tzdata"
+    assert "Debian Backports trixie-backports" in held["skipped"]
+    assert h.installed["tzdata"] == "2026c-0+deb13u1"
+    assert "kept back by apt (held, pinned, phased or needs a removal): docker-ce" in result.notes
+
+
+def test_release_installs_new_kernel_packages(state):
+    h = openssl_host()
+    h.installed["linux-image-amd64"] = "6.12.8+1"
+    h.candidates["linux-image-amd64"] = "6.12.9+1"
+    h.sources.update({"linux-image-amd64": "linux-signed-amd64",
+                      "linux-image-6.12.9-amd64": "linux-signed-amd64"})
+    h.source_versions["6.12.9-1"] = "6.12.9+1"
+    h.new_packages = {"linux-image-6.12.9-amd64": "6.12.9-1"}
+    result, _ = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "patched", result.reason
+    simulate, = helper_calls(h, "simulate")
+    assert "linux-image-6.12.9-amd64=6.12.9-1" in simulate
+    assert h.installed["linux-image-6.12.9-amd64"] == "6.12.9-1"
+
+
+def test_release_aborts_when_the_simulation_pulls_in_more(state):
+    h = release_host(extra_sim="Inst docker-ce [27.0] (28.0 Example:trixie [amd64])\n")
+    result, provider = run(state, h, cfg=release_config(allow_extra_upgrades=True), findings=[])
+    assert result.status == "aborted"
+    assert "would also upgrade docker-ce 27.0 -> 28.0" in result.reason
+    assert not provider.snaps
+
+
+def test_release_rolls_back_when_the_release_changes(state):
+    h = release_host(codename_after_install="forky")
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "rolled-back"
+    assert "the install changed the release: debian/trixie -> debian/forky" in result.reason
+    assert h.codename == "trixie" and provider.rolled_back
+
+
+def test_release_needs_a_snapshot(state):
+    h = release_host()
+    result, _ = run(state, h, cfg=release_config(allow_without_snapshot=True), findings=[],
+                    provider=NoSnapshots())
+    assert result.status == "aborted"
+    assert result.reason.startswith("patch_scope release needs a snapshot provider")
+    assert not helper_calls(h, "update")
+
+
+def test_release_refuses_derivatives(state):
+    from dataclasses import replace
+
+    h = release_host()
+    runner = PatchRunner(state, [], sleep=lambda s: None)
+    inv = replace(inventory(h), os_id="raspbian")
+    result = runner.run(release_config(), inv, [], "20261022T020000Z-0001",
+                        ScriptedTransport(h), FakeProvider(h))
+    assert result.status == "aborted"
+    assert "supports Debian and Ubuntu themselves, not raspbian" in result.reason
+
+
+def test_release_aborts_on_too_many_packages(state):
+    h = openssl_host()
+    for n in range(500):
+        h.installed[f"pkg{n}"] = "1.0-1"
+        h.candidates[f"pkg{n}"] = "1.0-2"
+        h.sources[f"pkg{n}"] = f"src{n}"
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "aborted"
+    assert result.reason.startswith("502 packages are more than the helper takes in one run")
+    assert not provider.snaps and not helper_calls(h, "simulate")
+
+
+def test_release_aborts_when_apt_cannot_simulate(state):
+    h = release_host(upgrade_fails="E: The package lists or status file could not be parsed")
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "aborted"
+    assert result.reason == ("apt upgrade simulation failed: The package lists or status file "
+                             "could not be parsed")
+    assert not provider.snaps
+
+
+def test_release_refuses_invalid_package_names(state):
+    h = release_host()
+    h.new_packages = {"evil\x1b[31m": "1.0"}
+    result, provider = run(state, h, cfg=release_config(), findings=[])
+    assert result.status == "aborted"
+    assert result.reason.startswith("invalid package in apt's upgrade simulation")
+    assert not provider.snaps
+
+
+def test_security_scope_still_checks_the_release(state):
+    h = openssl_host(codename_after_install="forky")
+    result, _ = run(state, h)
+    assert result.status == "rolled-back"
+    assert "the install changed the release" in result.reason

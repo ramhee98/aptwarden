@@ -263,11 +263,13 @@ def _policy_line(host: HostConfig | None) -> str:
     snap = host.snapshot
     snapshot = (f"proxmox {snap.get('type', '')} {snap.get('vmid', '')}"
                 if snap["provider"] == "proxmox" else "none")
+    scope = ("all release updates" if p.get("patch_scope") == "release"
+             else f"auto-patch {', '.join(p['auto_patch_severities'])}"
+             + (" + KEV" if p["auto_patch_kev"] else ""))
     items = [
         f"modes {', '.join(p['modes']) or '-'}",
         f"window {window.describe(p['window'], p.get('timezone'))}",
-        f"auto-patch {', '.join(p['auto_patch_severities'])}"
-        + (" + KEV" if p["auto_patch_kev"] else ""),
+        scope,
         f"rollback {p['rollback']}", f"restart {p['restart']}", f"reboot {p['reboot']}",
         f"snapshot {snapshot}", f"{len(host.healthchecks)} healthchecks",
     ]
@@ -306,6 +308,10 @@ def _next_patch(rec: HostRecord, host: HostConfig | None, definitions: list[Defi
         when = "open now"
     else:
         when = _local(window.next_start(p["window"], now, tz), tz)
+    if p.get("patch_scope") == "release":
+        # what apt offers is only known on the host, at run time
+        codename = rec.summary.get("codename") or "the release"
+        return NextPatch(when, [], f"all pending updates of {codename} (decided at run time)")
     items = planner.preview(rec.findings, p, definitions, rec.summary.get("codename", ""),
                             distro=rec.summary.get("distro") or "debian")
     active = {i.source_package for i in items if not i.skipped}

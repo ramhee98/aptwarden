@@ -730,3 +730,21 @@ def test_patches_lists_versions_below_each_run(make_config, capsys):
     assert lines[2].split()[2] == "patched"
     assert lines[3:] == ["    openssl 3.5.1-1 -> 3.5.4-1",
                          "    curl 8.14.1-2 -> 8.14.1-2+deb13u1"]
+
+
+def test_patch_run_release_scope_end_to_end(make_config, monkeypatch):
+    cfg = cfg_with(make_config, notify={"patch_summary": "immediate"})
+    cfg.hosts[0].policy["patch_scope"] = "release"  # the test provider stands in for Proxmox
+    runner, h, sent = patch_setup(cfg, monkeypatch)
+    h.installed["tzdata"] = "2026c-0+deb13u1"
+    h.candidates["tzdata"] = "2026f-0+deb13u1"
+    h.sources["tzdata"] = "tzdata"
+    run = runner.patch(cfg.hosts, ignore_window=True)
+    web = next(p for p in run.patches if p.host == "web01")
+    assert web.status == "patched", web.reason
+    assert web.scope == "release" and h.installed["tzdata"] == "2026f-0+deb13u1"
+    summary = sent[-1]
+    assert summary.kind == "summary"
+    assert "web01: patched (upgraded 3 packages (release updates))" in summary.body
+    assert "tzdata 2026c-0+deb13u1 -> 2026f-0+deb13u1  (release update)" in summary.body
+    assert "openssl 3.5.1-1 -> 3.5.7-1  (1 vulnerabilities, critical)" in summary.body

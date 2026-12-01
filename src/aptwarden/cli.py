@@ -269,7 +269,10 @@ def _patch_readiness(h: config.HostConfig, runner_cfg: config.Config) -> list[st
     from aptwarden.transport import TransportError, TransportFactory
 
     notes = []
-    snapshot_note = ("no snapshots" + ("" if h.policy["allow_without_snapshot"]
+    release = h.policy.get("patch_scope") == "release"
+    snapshot_note = ("no snapshots" + (" (patching would abort: patch_scope release needs them)"
+                                       if release else
+                                       "" if h.policy["allow_without_snapshot"]
                                        else " (patching would abort)")
                      if h.snapshot["provider"] == "none" else "")
     factory = TransportFactory()
@@ -304,6 +307,8 @@ def _patch_readiness(h: config.HostConfig, runner_cfg: config.Config) -> list[st
         else:
             notes.append(f"next window {nxt[0].strftime('%a %Y-%m-%d %H:%M %Z')} ({label})")
     notes.append(snapshot_note)
+    if release:
+        notes.append("patch scope: all release updates")
     return notes
 
 

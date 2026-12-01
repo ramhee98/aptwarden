@@ -159,6 +159,22 @@ plan → preflight → simulate → snapshot → apply → restart → healthche
    `util-linux 2.41.5-0+deb13u1`, `libcap2 1:2.75-10+deb13u1+b3` from
    `1:2.75-10+deb13u1`). The candidate must reach the fixed version and must not be
    blocked by a definition.
+
+   **Release updates** (`patch_scope: release`) replace the selection: after the
+   helper `update`, the unprivileged `apt-get -s --with-new-pkgs
+   --no-install-recommends upgrade` lists every pending update (apt keeps holds, pins
+   and Ubuntu's phased updates back). `apt-cache policy` without arguments gives the
+   Release fields of each package file, `apt-cache policy <pkgs>` which files offer
+   each target version. A version counts only if every file offering it belongs to the
+   host's own release (Debian: `o=Debian`, `n` = codename, `-updates`, `-security`;
+   Ubuntu: `o=Ubuntu`, `a` = the same three suites, plus the Ubuntu Pro ESM pockets).
+   Binaries are grouped by source package as above; a group with a foreign version,
+   a blocked candidate, a definition's `report` action, a non-upgrade or mixed source
+   versions is held back as a whole. Names and versions from the host are validated
+   like the inventory's. A snapshot provider is mandatory, and the plan must fit into
+   one helper call (500 packages). The rest of the pipeline is the same, except that
+   `allow_extra_upgrades` never applies and new packages are only allowed in the
+   version apt's upgrade simulation chose.
 2. **preflight:** The helper must answer via `sudo -n`. Healthchecks must be
    configured and pass *before* patching, so a pre-existing problem cannot trigger a
    rollback. The Proxmox snapshot feature must be available (a mount point on storage
@@ -185,7 +201,8 @@ plan → preflight → simulate → snapshot → apply → restart → healthche
    transaction. aptwarden therefore compares dpkg's list of installed packages, read
    before the snapshot, with the list after the install: every target must have its
    version, and any other change (a package removed, new or upgraded to a version that
-   was not given to the helper) fails the install, which rolls back.
+   was not given to the helper) fails the install, which rolls back. So does a change
+   of `ID` or `VERSION_CODENAME` in `/etc/os-release`.
 6. **restart:** needrestart `auto` (helper `needrestart restart`), `list` or `off`.
    needrestart's batch mode (`-b`) only lists services and never restarts them, so the
    helper lists (`-r l -b`), restarts without batch mode (`-r a -l`) and lists again.

@@ -440,7 +440,8 @@ Patching is opt-in per host. Every configured host is always included in reports
 - its `policy.modes` contains `patch`,
 - the run is inside one of its maintenance windows,
 - it has healthchecks,
-- it has a snapshot provider (or an explicit `allow_without_snapshot: true`).
+- it has a snapshot provider (or an explicit `allow_without_snapshot: true`; not for
+  [release updates](#release-updates-patch_scope-release)).
 
 ### Flow
 
@@ -469,6 +470,61 @@ The result is one of these statuses:
 A rollback discards everything written after the snapshot, e.g. received mail or
 database writes. The window is minutes, but for mail and database hosts consider
 `rollback: manual`.
+
+### Release updates (`patch_scope: release`)
+
+By default aptwarden only installs updates that fix a vulnerability
+(`patch_scope: security`). With `patch_scope: release` a host gets **every pending
+update of its own release** through the same safety net: Debian point releases
+(13.7 → 13.8), `trixie-updates` (time zones, certificates) and Ubuntu's `-updates`
+pocket. It never upgrades to another release.
+
+```yaml
+hosts:
+  - name: web01
+    snapshot: {provider: proxmox, vmid: 139, type: lxc}
+    policy:
+      modes: [report, dry-run, patch]
+      patch_scope: release
+```
+
+- **A snapshot is required.** The configuration is refused for a `patch` host without
+  a snapshot provider; `allow_without_snapshot` does not apply. Healthchecks are
+  required as always. This also keeps PVE nodes out, which cannot snapshot themselves.
+- **What apt offers decides the plan.** After refreshing the package lists, aptwarden
+  runs `apt-get -s --with-new-pkgs --no-install-recommends upgrade` as the normal SSH
+  user. apt keeps held and pinned packages (including
+  [`enforce_block: pin`](#pinning-blocked-versions-away-enforce_block-pin)) and
+  Ubuntu's phased updates back and never removes anything; such packages appear as a
+  note. New packages that an upgrade needs, such as a new kernel ABI package, are
+  installed; nothing else is.
+- **Only versions from the host's own release are installed.** For every version,
+  aptwarden reads which repositories offer it (`apt-cache policy`) and the Release data
+  of those repositories. Every one of them must be the release itself, `-updates` or
+  `-security`: on Debian `o=Debian` with the codename (`n=trixie`, `trixie-updates`,
+  `trixie-security`), on Ubuntu `o=Ubuntu` with the suite (`a=noble`, `noble-updates`,
+  `noble-security`) and Ubuntu Pro's `esm-infra`/`esm-apps` pockets. A version from
+  backports, `proposed-updates`, `-proposed`, another vendor's repository, or offered
+  there as well, holds its whole source package back with the reason.
+- **Definitions still apply.** A source package is held back when its candidate is
+  blocked by a definition, or when a definition restricts one of its vulnerabilities
+  to reporting.
+- **Fail closed.** If the simulation of the plan would still upgrade, install or
+  remove anything else, the run is `aborted` before the snapshot. More than 500
+  packages (what the helper takes in one call) also abort: upgrade such a host by hand
+  once.
+- **The release is checked afterwards.** If `ID` or `VERSION_CODENAME` in
+  `/etc/os-release` changed during the install, the install counts as failed and is
+  rolled back. This check runs in both scopes.
+- **Only Debian and Ubuntu themselves.** Derivatives (`ID_LIKE=debian`) are refused,
+  their repositories are not known.
+- **The helper is unchanged.** Release updates are an ordinary `install` of named
+  `package=version`s, so a host needs no new helper.
+
+Results, mails and the status page show these runs as release updates; a package
+without a known vulnerability is listed as `(release update)`. The status page cannot
+preview such a run, since what apt offers is only known on the host. The severity
+flags of `aptwarden patch` (`--all-severities`, `--min-severity`) do not apply.
 
 ### Target hosts: helper and sudo
 

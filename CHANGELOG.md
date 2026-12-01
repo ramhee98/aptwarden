@@ -3,6 +3,28 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Upgrade notes
+
+- **No helper change is needed.** Release updates use the helper's existing `install`.
+
+### New
+
+- **Release updates (`policy.patch_scope: release`).** Opt-in per host: every pending
+  update of the host's own release (Debian point releases, `-updates`, Ubuntu's
+  `-updates` pocket) goes through the patch pipeline with snapshot, healthchecks and
+  rollback, not only vulnerability fixes. Only versions that every offering repository
+  marks as the host's own release are installed. Backports, proposed updates and other
+  vendors' repositories are held back with the reason, and so are packages blocked by a
+  definition. A snapshot provider is required, and derivatives are refused. See the
+  README, "Release updates".
+
+### Fixes
+
+- **A patch that changes the release is rolled back.** After the install, `ID` and
+  `VERSION_CODENAME` in `/etc/os-release` must be unchanged, in both scopes.
+
 ## 0.10.1 (2026-11-24)
 
 ### Upgrade notes

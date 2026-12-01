@@ -101,6 +101,9 @@ snapshots:
 
 policy:                            # defaults for every host, overridable per host
   modes: [report]                  # report | dry-run | patch
+  patch_scope: security            # security: only vulnerability fixes; release: every
+                                   # pending update of the host's own release (point
+                                   # releases), needs a snapshot provider
   auto_patch_severities: [critical, high]
   auto_patch_kev: true
   window: []                       # e.g. ["Mon..Fri 02:00-04:00"]; empty = any time

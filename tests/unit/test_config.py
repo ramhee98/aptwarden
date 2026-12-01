@@ -100,3 +100,25 @@ def test_depends_on(make_config):
                              {"name": "proxy01", "depends_on": ["dns01"]}, {"name": "dns01"}])
     assert cfg.select_hosts(["web01"])[0].depends_on == ["proxy01", "dns01"]
     assert cfg.select_hosts(["dns01"])[0].depends_on == []
+
+
+PROXMOX = {"url": "https://192.0.2.9:8006", "node": "pve", "token_id": "a@pve!t",
+           "token_file": "/dev/null", "tls_fingerprint": "AA:" * 31 + "AA"}
+
+
+def test_patch_scope(make_config):
+    cfg = make_config(hosts=[{"name": "a"}])
+    assert cfg.hosts[0].policy["patch_scope"] == "security"
+    with pytest.raises(ConfigError, match="patch_scope"):
+        make_config(hosts=[{"name": "a", "policy": {"patch_scope": "everything"}}])
+    # release updates never run without a snapshot to roll back to
+    with pytest.raises(ConfigError, match="patch_scope release needs a snapshot provider"):
+        make_config(hosts=[{"name": "a", "policy": {
+            "patch_scope": "release", "modes": ["patch"], "allow_without_snapshot": True}}])
+    # a dry run changes nothing, and report-only hosts never patch
+    make_config(hosts=[{"name": "a", "policy": {"patch_scope": "release",
+                                                "modes": ["report", "dry-run"]}}])
+    cfg = make_config(proxmox=PROXMOX, hosts=[{
+        "name": "a", "policy": {"patch_scope": "release", "modes": ["patch"]},
+        "snapshot": {"provider": "proxmox", "vmid": 139, "type": "lxc"}}])
+    assert cfg.hosts[0].policy["patch_scope"] == "release"
