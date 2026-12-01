@@ -3,7 +3,14 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
-## Unreleased
+## 0.11.1 (2026-12-01)
+
+### Upgrade notes
+
+- **No helper or configuration change is needed.**
+- **Run `aptwarden hosts check` after the update.** A host whose apt sources are not
+  readable for the aptwarden user now shows `apt sources NOT readable without root`,
+  and its patch runs abort until the file is readable (`chmod 644`).
 
 ### Fixes
 
