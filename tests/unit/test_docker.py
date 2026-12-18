@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from importlib import resources
 
 import pytest
@@ -538,8 +539,73 @@ def test_docker_healthcheck_states(make_config, state, health_status, ok):
     t = FakeTransport("h", {("sudo", "-n", HELPER, "docker", "list"): (0, text, "")})
     result = health.run_check(health_config(make_config, {"docker": "c"}), t)
     assert result.ok is ok
+    assert result.starting is (health_status == "starting")
     if not ok:
         assert result.detail == f"c {state}" + (f", {health_status}" if health_status else "")
+
+
+def test_a_starting_container_with_a_failing_one_is_no_reason_to_wait(make_config):
+    from aptwarden import health
+
+    text = listing([container("a", "nginx", IMG_NGINX, health="starting"),
+                    container("b", "nginx", IMG_NGINX, state="exited")], [])
+    t = FakeTransport("h", {("sudo", "-n", HELPER, "docker", "list"): (0, text, "")})
+    assert health.run_check(health_config(make_config, {"docker": "a"}), t).starting
+    # one of them failed for good: waiting longer would not help
+    text = listing([container("a", "nginx", IMG_NGINX, health="starting", project="p",
+                              service="a"),
+                    container("b", "nginx", IMG_NGINX, state="exited", project="p",
+                              service="b")], [])
+    t = FakeTransport("h", {("sudo", "-n", HELPER, "docker", "list"): (0, text, "")})
+    result = health.run_check(health_config(make_config, {"docker": "p/*"}), t)
+    assert not result.ok and not result.starting
+
+
+@pytest.mark.parametrize("answers, retries, starting, calls, ok", [
+    # an image whose healthcheck answers every minute: waited for, up to `starting`
+    (["starting"] * 12 + ["ok"], 6, 300, 13, True),
+    (["starting"] * 100, 6, 60, 1 + 6 + 12, False),
+    # any other failure ends after the retries
+    (["failed"] * 100, 6, 300, 7, False),
+    (["starting"] * 3 + ["failed"] * 100, 6, 300, 7, False),
+    (["starting"] * 12 + ["ok"], 6, 0, 7, False),
+])
+def test_wait_healthy_waits_for_starting_containers(monkeypatch, answers, retries, starting,
+                                                    calls, ok):
+    from aptwarden import health
+
+    seen = []
+
+    def run_all(checks, transport):
+        answer = answers[min(len(seen), len(answers) - 1)]
+        seen.append(answer)
+        return [health.CheckResult("docker web/*", answer == "ok", answer,
+                                   starting=answer == "starting"),
+                health.CheckResult("tcp x:80", True)]
+
+    monkeypatch.setattr(health, "run_all", run_all)
+    results = health.wait_healthy([{}], FakeTransport("h", {}), grace=10, retries=retries,
+                                  interval=5, starting=starting, sleep=lambda s: None)
+    assert len(seen) == calls
+    assert all(r.ok for r in results) is ok
+
+
+def test_verify_accepts_a_container_that_already_ran_the_newest_image():
+    old = parse_list(listing([container("app", "nginx:1.27", IMG_NGINX)],
+                             [image(IMG_NGINX, digests=["nginx@" + D_OLD])]))
+    target = docker.UpdateTarget("container", "app", [replace(old.containers[0],
+                                                              latest_digest=D_NEW)])
+    same = parse_list(listing([container("app", "nginx:1.27", IMG_NGINX)],
+                              [image(IMG_NGINX, digests=["nginx@" + D_OLD])]))
+    assert docker.verify_updated([target], same)[0] == ["app: app still runs the old image"]
+    both = parse_list(listing([container("app", "nginx:1.27", IMG_NGINX)],
+                              [image(IMG_NGINX, digests=["nginx@" + D_OLD, "nginx@" + D_NEW])]))
+    assert docker.verify_updated([target], both) == ([], ["app: app already ran the newest image"])
+    remaining, notes = docker.drop_current([target], both)
+    assert remaining == [] and notes == [
+        "app: already runs the newest nginx:1.27 (the registry published a new digest for "
+        "the same image)"]
+    assert docker.drop_current([target], same) == ([target], [])
 
 
 def test_docker_healthcheck_with_an_old_helper(make_config):

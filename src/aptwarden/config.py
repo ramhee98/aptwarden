@@ -51,7 +51,8 @@ DEFAULTS: dict = {
         "enforce_block": "alert",
         "patch_scope": "security",
     },
-    "health": {"grace": "10s", "retries": 6, "interval": "5s", "connect_to": None,
+    "health": {"grace": "10s", "retries": 6, "interval": "5s", "starting": "5m",
+               "connect_to": None,
                "redirects": "same-host", "allowed_networks": []},
     "snapshots": {"keep": "7d", "vmstate": False},
     # Docker containers on the hosts (helper 5): per host docker.enabled.
@@ -488,7 +489,8 @@ def _check_durations(section: dict) -> None:
         if isinstance(value, dict):
             _check_durations(value)
         elif key in ("refresh_interval", "max_age", "cache_ttl", "negative_ttl", "budget",
-                     "remind_after", "grace", "interval", "keep", "check_interval"):
+                     "remind_after", "grace", "interval", "starting", "keep",
+                     "check_interval"):
             parse_duration(value)
 
 

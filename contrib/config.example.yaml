@@ -131,6 +131,8 @@ health:                            # timing of the post-patch healthchecks
   grace: 10s
   retries: 6
   interval: 5s
+  starting: 5m                     # retries go on this much longer while the only failures
+                                   # are containers whose Docker healthcheck is starting
   connect_to: null                 # default for http checks from the central host, e.g. the
                                    # reverse proxy's internal IP (a check's own value wins)
   redirects: same-host             # follow redirects to the same host only; any | none

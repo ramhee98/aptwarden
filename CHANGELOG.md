@@ -3,6 +3,23 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Fixes
+
+- **A new digest for an unchanged image no longer fails the update.** Registries
+  publish a new digest for a tag when only the index of a multi-platform image changes
+  (another platform, new attestations). aptwarden reported a newer image, pulled it,
+  found the container still on the same image and rolled the host back to its
+  snapshot. After the pull it now checks whether the image the container runs carries
+  the new digest; then the container is current, the run notes `already runs the
+  newest …` and, if nothing else is to do, ends as `nothing-to-do` before the snapshot.
+- **Docker healthchecks wait for containers that are still starting.** An image whose
+  healthcheck runs every minute (vaultwarden) stays `starting` for up to a minute after
+  every start, longer than the default retries (about 40 seconds): the check failed
+  after every rollback or restart of Docker. While the only failures are containers in
+  `starting`, the retries now go on for up to `health.starting` (default `5m`).
+
 ## 0.13.0 (2026-12-18)
 
 ### Upgrade notes

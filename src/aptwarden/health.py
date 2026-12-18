@@ -34,6 +34,7 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import logging
+import math
 import re
 import socket
 import ssl
@@ -55,6 +56,8 @@ class CheckResult:
     check: str
     ok: bool
     detail: str = ""
+    # failed only because a container's Docker healthcheck has not answered yet
+    starting: bool = False
 
     def __str__(self) -> str:
         return f"{self.check}: {'ok' if self.ok else 'FAILED'}" + (
@@ -386,8 +389,9 @@ def _docker(name: str, check: dict, transport: Transport) -> CheckResult:
     found = docker.select(inv, check["docker"])
     if not found:
         return CheckResult(name, False, "no such container")
-    bad = [docker.health_detail(c) for c in found if not docker.healthy(c)]
-    return CheckResult(name, not bad, "; ".join(bad))
+    unhealthy = [c for c in found if not docker.healthy(c)]
+    return CheckResult(name, not unhealthy, "; ".join(docker.health_detail(c) for c in unhealthy),
+                       starting=bool(unhealthy) and all(docker.starting(c) for c in unhealthy))
 
 
 def run_all(checks: list[dict], transport: Transport) -> list[CheckResult]:
@@ -395,15 +399,22 @@ def run_all(checks: list[dict], transport: Transport) -> list[CheckResult]:
 
 
 def wait_healthy(checks: list[dict], transport: Transport, *, grace: float, retries: int,
-                 interval: float, sleep: Callable[[float], None] = time.sleep
-                 ) -> list[CheckResult]:
+                 interval: float, starting: float = 0,
+                 sleep: Callable[[float], None] = time.sleep) -> list[CheckResult]:
     """Wait ``grace`` seconds, then retry until every check passes or the
-    retries are used up. Returns the last results."""
+    retries are used up. While the only failures are containers whose Docker
+    healthcheck has not answered yet (``starting``; an image may check only every
+    minute), the retries go on for up to ``starting`` seconds more. Returns the last
+    results."""
     sleep(grace)
     results = run_all(checks, transport)
-    for _ in range(retries):
-        if all(r.ok for r in results):
+    extra = math.ceil(starting / interval) if interval > 0 else 0
+    tries = 0
+    while not all(r.ok for r in results):
+        if tries >= retries and (tries >= retries + extra
+                                 or not all(r.ok or r.starting for r in results)):
             break
+        tries += 1
         sleep(interval)
         results = run_all(checks, transport)
     for r in results:

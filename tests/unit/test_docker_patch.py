@@ -38,12 +38,14 @@ class DockerHost(Host):
     """A scripted host with compose project web: nginx (outdated) and db (current)."""
 
     def __init__(self, *a, targets=TARGETS, break_on_update=False, stay_old=False,
-                 pull_fails=False, **kw):
+                 pull_fails=False, same_image=False, **kw):
         super().__init__(*a, **kw)
         self.targets = targets
         self.break_on_update = break_on_update
         self.stay_old = stay_old
         self.pull_fails = pull_fails
+        # the registry's new digest names the image the host already has
+        self.same_image = same_image
         self.pulled = False
         self.up_fails = None
         self.up_lost = False
@@ -96,6 +98,9 @@ class DockerTransport(ScriptedTransport):
             if h.pull_fails:
                 return ok(rc=1, err="Error response from daemon: manifest unknown")
             h.pulled = True
+            if h.same_image:
+                h.images[OLD] = h.images[OLD] + ["nginx@" + D_NEW]
+                h.stay_old = True
             return ok()
         if sub in ("up", "revert") and args[0] == "container":
             name, token = args[1], args[2]
@@ -641,3 +646,27 @@ def test_status_page_does_not_count_kept_containers(make_config):
     assert image_updates(rec) == []
     assert [c["name"] for c in inv.docker.summary()["containers"] if c.get("backup")] == [
         "app.aptw-run1"]
+
+
+def test_a_new_digest_for_the_same_image_needs_no_update(state):
+    """The registry published a new index for the tag (e.g. another platform added):
+    the pull only adds the digest to the image the container runs. Nothing to
+    recreate, so no snapshot and no rollback."""
+    h = nginx_host(same_image=True)
+    result, provider = run_docker(state, h)
+    assert result.status == "nothing-to-do", result.reason
+    assert result.reason == "the containers already run the newest images"
+    assert result.notes == ["web/nginx (web-nginx-1): already runs the newest nginx:1.27 (the "
+                            "registry published a new digest for the same image)"]
+    assert docker_calls(h, "pull") == [["pull", "compose", "web", "nginx"]]
+    assert docker_calls(h, "up") == [] and not provider.snaps
+    assert result.docker_items == [] and not result.alert
+
+
+def test_a_new_digest_for_the_same_image_with_packages(state):
+    h = openssl_docker_host(same_image=True)
+    result, provider = run_docker(state, h, findings=[finding()])
+    assert result.status == "patched", result.reason
+    assert result.reason == "upgraded 2 packages"
+    assert docker_calls(h, "up") == [] and result.docker_items == []
+    assert any("already runs the newest nginx:1.27" in n for n in result.notes)

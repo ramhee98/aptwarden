@@ -754,6 +754,10 @@
         "interval": {
           "$ref": "#/$defs/duration"
         },
+        "starting": {
+          "description": "How much longer the retries go on while the only failures are containers whose Docker healthcheck is still starting",
+          "$ref": "#/$defs/duration"
+        },
         "connect_to": {
           "description": "Default connect_to for this scope's HTTP checks run from the central host",
           "type": [

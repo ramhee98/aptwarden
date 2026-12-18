@@ -193,7 +193,11 @@ container vaultwarden
   projects the host refuses and why.
 - **The flow:** pull the newer images (the running containers stay as they are), the
   snapshot, recreate exactly the containers with a newer image, check that each runs a
-  new image of its repository, then the healthchecks. Package updates of the same run
+  new image of its repository, then the healthchecks. A registry may publish a new
+  digest for an unchanged image (a multi-platform image's index changes when another
+  platform is added): the pull then only adds the digest to the image the container
+  already runs, and the run notes `already runs the newest …` instead of taking a
+  snapshot. Package updates of the same run
   come first, so one snapshot covers both. Compose services are recreated with
   `docker compose up --detach --no-build --pull never --no-deps SERVICE...`.
 - **Single containers** are recreated from their own configuration: what was given
@@ -980,8 +984,10 @@ findings are below the policy's threshold.
 ### Docker healthchecks
 
 A `docker` check passes when the containers it names have been running for 10 seconds
-without a restart and, if they have a Docker healthcheck, are `healthy` (`starting`
-counts as not yet, so the retries wait for it). Right after a start, a container that
+without a restart and, if they have a Docker healthcheck, are `healthy`. `starting`
+counts as not yet: while the only failures are containers whose healthcheck is still
+starting, the retries go on for up to `health.starting` (default `5m`) more, since an
+image may check only every minute (vaultwarden). Right after a start, a container that
 crashes in a loop with a restart policy looks like any other; the 10 seconds catch it:
 
 ```yaml

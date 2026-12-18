@@ -242,6 +242,7 @@ class PatchRunner:
         h = host.health
         return health.wait_healthy(host.healthchecks, t, grace=parse_duration(h["grace"]),
                                    retries=h["retries"], interval=parse_duration(h["interval"]),
+                                   starting=parse_duration(h.get("starting", "0s")),
                                    sleep=self.sleep)
 
     # --- pipeline --------------------------------------------------------------
@@ -386,7 +387,7 @@ class PatchRunner:
             result.reason = (f"would upgrade {len(targets)} packages" + self._scope_note(result)
                              + self._docker_note(docker_targets, "would update"))
             return
-        self._docker_pull(result, host, t, docker_targets)
+        docker_targets = self._docker_pull(result, host, t, docker_targets)
 
         result.stage = "preflight-health"
         before = health.run_all(host.healthchecks, t)
@@ -517,10 +518,13 @@ class PatchRunner:
         return f"; {verb} {', '.join(x.label for x in targets)}" if targets else ""
 
     def _docker_pull(self, result: HostPatchResult, host: HostConfig, t: Transport,
-                     targets: list[docker.UpdateTarget]) -> None:
-        """Pull the new images. The running containers stay as they are."""
+                     targets: list[docker.UpdateTarget]) -> list[docker.UpdateTarget]:
+        """Pull the new images. The running containers stay as they are. Returns the
+        targets that still need an update: a registry may publish a new digest for the
+        same image (a new index of a multi-platform image, e.g. another platform added),
+        which the pull only adds to the image the container already runs."""
         if not targets:
-            return
+            return []
         result.stage = "pull"
         for x in targets:
             what = x.services if x.kind == "compose" else []
@@ -528,6 +532,13 @@ class PatchRunner:
             if not r.ok:
                 raise PatchAbort(f"docker pull {x.name} failed, nothing changed: "
                                  + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
+        inv = docker.collect(t, host.ssh.helper)
+        if inv.error:
+            raise PatchAbort(f"containers after the pull unknown, nothing changed: {inv.error}")
+        remaining, notes = docker.drop_current(targets, inv)
+        result.notes += notes
+        result.docker_items = [x.to_dict() for x in remaining]
+        return remaining
 
     def _docker_apply(self, result: HostPatchResult, host: HostConfig, t: Transport,
                       targets: list[docker.UpdateTarget]) -> None:
@@ -586,7 +597,11 @@ class PatchRunner:
             result.status = "dry-run"
             result.reason = self._docker_note(targets, "would update")[2:]
             return
-        self._docker_pull(result, host, t, targets)
+        targets = self._docker_pull(result, host, t, targets)
+        if not targets:
+            result.status = "nothing-to-do"
+            result.reason = "the containers already run the newest images"
+            return
         result.stage = "preflight-health"
         before = health.run_all(host.healthchecks, t)
         result.health_before = [str(c) for c in before]

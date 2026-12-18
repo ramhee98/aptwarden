@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 
 from aptwarden.log import safe
@@ -391,6 +391,11 @@ def healthy(c: Container) -> bool:
         and (c.uptime is None or c.uptime >= MIN_UPTIME)
 
 
+def starting(c: Container) -> bool:
+    """Running, its Docker healthcheck has not answered yet."""
+    return c.state == "running" and c.health == "starting"
+
+
 def health_detail(c: Container) -> str:
     detail = f"{c.name} {c.state}" + (f", {c.health}" if c.health else "")
     if c.state == "running" and c.uptime is not None and c.uptime < MIN_UPTIME:
@@ -518,6 +523,38 @@ def allow(planned: list[UpdateTarget], allowed: Targets) -> None:
             t.skipped = f"not listed in {TARGETS_FILE} on the host"
 
 
+def _runs_digest(c: Container, inv: DockerInventory) -> bool:
+    """The image the container runs carries the registry digest it was planned for."""
+    image = inv.images.get(c.image_id)
+    ref = c.ref
+    return bool(c.latest_digest and image and ref
+                and c.latest_digest in image.digests(ref.name))
+
+
+def drop_current(targets: list[UpdateTarget], inv: DockerInventory
+                 ) -> tuple[list[UpdateTarget], list[str]]:
+    """After the pull: leave out the containers whose own image now carries the new
+    digest. The registry had published a new digest for the image they already run
+    (e.g. a new index of a multi-platform image); recreating them would change
+    nothing. ``inv`` is the inventory after the pull. Returns (targets still to
+    update, notes)."""
+    now = {c.name: c for c in inv.containers}
+    remaining, notes = [], []
+    for t in targets:
+        keep = []
+        for c in t.containers:
+            current = now.get(c.name)
+            if current is not None and current.image_id == c.image_id \
+                    and _runs_digest(c, inv):
+                notes.append(f"{c.label}: already runs the newest {c.image} (the registry "
+                             "published a new digest for the same image)")
+            else:
+                keep.append(c)
+        if keep:
+            remaining.append(replace(t, containers=keep))
+    return remaining, notes
+
+
 def verify_updated(targets: list[UpdateTarget], inv: DockerInventory) -> tuple[list[str],
                                                                                list[str]]:
     """After the update: every updated container runs a new image of its repository.
@@ -538,7 +575,9 @@ def verify_updated(targets: list[UpdateTarget], inv: DockerInventory) -> tuple[l
             for c in now:
                 image = inv.images.get(c.image_id)
                 digests = image.digests(ref.name) if image and ref else set()
-                if c.image_id == old.image_id:
+                if c.image_id == old.image_id and _runs_digest(old, inv):
+                    notes.append(f"{what}: {c.name} already ran the newest image")
+                elif c.image_id == old.image_id:
                     problems.append(f"{what}: {c.name} still runs the old image")
                 elif not digests:
                     problems.append(f"{what}: {c.name} runs an image without a registry "
