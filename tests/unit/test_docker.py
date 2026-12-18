@@ -343,6 +343,23 @@ def test_registry_refuses_foreign_token_services():
     assert http.urls("GET") == []
 
 
+def test_registry_never_follows_redirects():
+    http = hub()
+    RegistryClient(http, ["docker.io"]).digest(NGINX)
+    assert http.redirects is False  # the last request; every one goes through _request
+    http = hub()
+    seen = []
+    real = http.request
+
+    def request(method, url, **kw):
+        seen.append(kw.get("redirects"))
+        return real(method, url, **kw)
+
+    http.request = request
+    RegistryClient(http, ["docker.io"]).digest(NGINX)
+    assert seen == [False, False, False]
+
+
 def test_registry_refuses_registries_not_listed():
     http = FakeHttp({})
     with pytest.raises(RegistryError, match="not in docker.registries"):
@@ -352,7 +369,7 @@ def test_registry_refuses_registries_not_listed():
 
 @pytest.mark.parametrize("status, message", [
     (404, "not found in the registry"), (403, "needs credentials"), (429, "rate limited"),
-    (500, "HTTP 500")])
+    (500, "HTTP 500"), (307, "redirected \\(HTTP 307\\); aptwarden does not follow")])
 def test_registry_errors(status, message):
     http = FakeHttp({("HEAD", "https://ghcr.io/v2/example/app/manifests/latest"):
                      Response(status)})

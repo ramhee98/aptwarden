@@ -131,3 +131,34 @@ def test_read_body_reads_in_blocks_and_inflates_bounded():
 def test_only_http_and_https_urls(url):
     with pytest.raises(HttpError, match="only http and https URLs are allowed"):
         client().get(url)
+
+
+def test_redirects_can_be_returned_instead_of_followed():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/from":
+                self.send_response(302)
+                self.send_header("Location", "/to")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/from"
+        client = HttpClient(timeout=10, retries=0)
+        followed = client.request("GET", url)
+        assert followed.status == 200 and followed.body == b"ok"
+        kept = client.request("GET", url, redirects=False)
+        assert kept.status == 302 and kept.headers["location"] == "/to"
+    finally:
+        server.shutdown()
+        server.server_close()

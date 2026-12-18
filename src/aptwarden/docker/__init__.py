@@ -217,6 +217,8 @@ class DockerInventory:
 
 def _container_summary(c: Container) -> dict:
     d = asdict(c)
+    if c.backup:
+        d["backup"] = True  # kept by an update for a revert, no update candidate
     for key in ("health", "latest_digest", "uptime"):
         if d[key] is None:
             del d[key]

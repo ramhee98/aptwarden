@@ -465,9 +465,10 @@ class PatchRunner:
         Docker updates that failed in runs that
         only updated containers (in a run that also installed packages the image may not
         be what broke)."""
-        failed: dict[tuple[str, str], str] = {}
-        for p in self.state.patches(host, 100, skipped=False):
-            if p.get("status") not in ALERT_STATUSES or not p.get("docker_changed") \
+        failed: dict[tuple, str] = {}
+        # every failed run, however old: the history of runs that went fine may be long
+        for p in self.state.patches_with_status(host, ALERT_STATUSES):
+            if not p.get("docker_changed") \
                     or p.get("packages_changed") or p.get("items"):
                 continue
             for item in p.get("docker_items", []):
@@ -492,9 +493,17 @@ class PatchRunner:
         result.notes += [f"{docker.TARGETS_FILE}: {p}" for p in allowed.problems]
         docker.allow(planned, allowed)
         for target in planned:
-            if target.kind == "container" and not target.skipped \
-                    and target.containers[0].state != "running":
+            if target.kind != "container" or target.skipped:
+                continue
+            if target.containers[0].state != "running":
                 target.skipped = f"not running ({target.containers[0].state})"
+                continue
+            # what the helper would refuse to recreate (--rm, shared namespaces, ...),
+            # asked now: refused after the snapshot, it would cost a rollback
+            r = self._helper(t, host, "docker", "check", "container", target.name, timeout=120)
+            if not r.ok:
+                target.skipped = ((r.stderr or r.stdout).strip().removeprefix(
+                    "aptwarden-helper: ")[-300:] or f"helper docker check exited {r.returncode}")
         active = [x for x in planned if not x.skipped]
         result.docker_items = [x.to_dict() for x in active]
         result.docker_skipped = [x.to_dict() for x in planned if x.skipped]
@@ -526,9 +535,13 @@ class PatchRunner:
         if not targets:
             return
         result.stage = "docker"
-        result.docker_changed = True
         items = {(i["kind"], i["name"]): i for i in result.docker_items}
         for x in targets:
+            item = items[(x.kind, x.name)]
+            # changed until the helper says otherwise: a lost connection may come after
+            # the container was recreated
+            item["applied"] = True
+            result.docker_changed = True
             if x.kind == "compose":
                 r = self._helper(t, host, "docker", "up", "compose", x.name, *x.services,
                                  timeout=1800)
@@ -536,11 +549,18 @@ class PatchRunner:
                 # the old container is kept as NAME.aptw-RUN for a revert
                 r = self._helper(t, host, "docker", "up", "container", x.name, result.run_id,
                                  timeout=1800)
-            # exit 2: refused, or the helper put the old container back itself
-            items[(x.kind, x.name)]["applied"] = r.ok or r.returncode != 2
-            if not r.ok:
-                raise TransportError(f"docker update of {x.label} failed: "
-                                     + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
+                # exit 2: refused, or the helper put the old container back itself
+                item["applied"] = r.ok or r.returncode != HELPER_REFUSED
+            if r.ok:
+                continue
+            error = (r.stderr or r.stdout).strip()[-500:] or "no output"
+            if not result.packages_changed \
+                    and not any(i.get("applied") for i in result.docker_items):
+                # nothing on the host changed: no rollback, no alert
+                result.docker_changed = False
+                raise PatchAbort(f"docker update of {x.label} refused, nothing changed: "
+                                 + error)
+            raise TransportError(f"docker update of {x.label} failed: " + error)
         inv = docker.collect(t, host.ssh.helper)
         if inv.error:
             raise TransportError(f"containers after the update unknown: {inv.error}")

@@ -650,7 +650,8 @@ def image_updates(rec: HostRecord) -> list[str] | None:
     if not isinstance(inv, dict) or inv.get("error"):
         return None
     return [c.get("name", "?") for c in inv.get("containers", [])
-            if isinstance(c, dict) and c.get("update") == "available"]
+            if isinstance(c, dict) and c.get("update") == "available"
+            and not c.get("backup")]
 
 
 def _image_badge(rec: HostRecord) -> str:

@@ -337,7 +337,7 @@ container_image() {
     esac
 }
 
-# recreate up|revert NAME TOKEN: see the comment at the top of the program.
+# recreate up|revert|check NAME TOKEN: see the comment at the top of the program.
 recreate() {
     command -v python3 >/dev/null 2>&1 || {
         echo "python3 not installed: needed to recreate single containers" >&2
@@ -557,9 +557,10 @@ def restore(api, name, backup, policy):
     api.call("POST", f"/containers/{b['Id']}/start")
 
 
-def prepare(api, name, token):
-    """Everything before the first change: the checks and the new container's
-    configuration."""
+def check(api, name, token=None):
+    """The container, if aptwarden may recreate it: it runs, and nothing it cannot
+    recreate faithfully. ``docker check`` asks this when planning, before the
+    snapshot."""
     c = container(api, name)
     if c is None:
         raise Refused(f"no container named {name}")
@@ -568,6 +569,13 @@ def prepare(api, name, token):
     problem = refusal(api, c)
     if problem:
         raise Refused(problem)
+    return c
+
+
+def prepare(api, name, token):
+    """Everything before the first change: the checks and the new container's
+    configuration."""
+    c = check(api, name)
     ref = c["Config"]["Image"]
     try:
         new = api.call("GET", f"/images/{q(ref)}/json")
@@ -639,7 +647,7 @@ def main(argv):
         print(f"aptwarden-helper: docker API on {path}: {e}", file=sys.stderr)
         return 2
     try:
-        (up if command == "up" else revert)(api, name, token)
+        {"up": up, "revert": revert, "check": check}[command](api, name, token)
     except Refused as e:
         print(f"aptwarden-helper: {e}", file=sys.stderr)
         return 2
@@ -780,7 +788,7 @@ EOF
         exec systemctl reboot
         ;;
     docker)
-        [ "$#" -gt 0 ] || die "usage: docker list|targets|pull|up|revert ..."
+        [ "$#" -gt 0 ] || die "usage: docker list|targets|check|pull|up|revert ..."
         sub=$1
         shift
         command -v docker >/dev/null 2>&1 || { echo "docker not installed" >&2; exit 3; }
@@ -796,6 +804,12 @@ EOF
                 find_target container "$name"
                 container_image "$name"
                 docker pull --quiet -- "$ref" >/dev/null
+                ;;
+            check:container:2)
+                # read only: would up refuse this container?
+                name=$2
+                find_target container "$name"
+                recreate check "$name" -
                 ;;
             up:container:3|revert:container:3)
                 name=$2
@@ -826,7 +840,7 @@ EOF
                 revert_compose "$@"
                 ;;
             *)
-                die "usage: docker list|targets|pull|up|revert compose PROJECT ...|container NAME ..."
+                die "usage: docker list|targets|check|pull|up|revert compose PROJECT ...|container NAME ..."
                 ;;
         esac
         ;;

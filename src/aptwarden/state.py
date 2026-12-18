@@ -254,6 +254,14 @@ class State:
             "AND (? OR status != 'skipped') "
             "ORDER BY started_at DESC, run_id DESC LIMIT ?", (host, host, skipped, limit))]
 
+    def patches_with_status(self, host: str, statuses) -> list[dict]:
+        """All of the host's patch results with one of ``statuses``, newest first."""
+        statuses = sorted(statuses)
+        marks = ", ".join("?" * len(statuses))
+        return [json.loads(r[0]) for r in self.db.execute(
+            f"SELECT data FROM patches WHERE host = ? AND status IN ({marks}) "  # nosec B608
+            "ORDER BY started_at DESC, run_id DESC", (host, *statuses))]
+
     def patches_stored_after(self, position: int) -> tuple[list[dict], int]:
         """Patch results stored after ``position`` (oldest first) and the position of the
         newest one. Results are stored when a host is done, so a run that started before

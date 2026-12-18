@@ -145,6 +145,9 @@ class RegistryClient:
             resp = self._request("GET", url, None)
         if resp.status in (401, 403):
             raise RegistryError("the registry needs credentials (private image?)")
+        if 300 <= resp.status < 400:
+            raise RegistryError(f"the registry redirected (HTTP {resp.status}); aptwarden "
+                                "does not follow registry redirects")
         if resp.status == 404:
             raise RegistryError("not found in the registry (tag removed?)")
         if resp.status == 429:
@@ -165,7 +168,8 @@ class RegistryClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         try:
-            return self.http.request(method, url, headers=headers, retries=1)
+            # never to another host with the token: only the allowed registries are asked
+            return self.http.request(method, url, headers=headers, retries=1, redirects=False)
         except HttpError as e:
             raise RegistryError(str(e)) from None
 
@@ -192,7 +196,8 @@ class RegistryClient:
                                                           ("scope", scope)) if v})
         sep = "&" if parts.query else "?"
         try:
-            resp = self.http.request("GET", f"{realm}{sep}{query}", retries=1)
+            resp = self.http.request("GET", f"{realm}{sep}{query}", retries=1,
+                                     redirects=False)
         except HttpError as e:
             raise RegistryError(f"token service: {e}") from None
         if resp.status in (401, 403):

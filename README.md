@@ -203,15 +203,16 @@ container vaultwarden
   keep their data. The old container is stopped, renamed `NAME.aptw-RUN` with restart
   policy `no` and kept until the next update. aptwarden refuses containers started with
   `--rm` or legacy `--link`, containers in another container's network namespace or
-  whose namespaces others join, stopped containers, and containers of compose or swarm.
-  Needs `python3` on the host.
+  whose namespaces others join, stopped containers, and containers of compose or swarm;
+  it checks this while planning, before pull and snapshot, and the run notes why a
+  container is skipped. Needs `python3` on the host.
 - **Rollback:** to the snapshot, like packages. Without a snapshot provider, Docker
   updates do not need `allow_without_snapshot`: aptwarden points each compose
   service's tag back at its previous image and recreates it, and puts a single
   container's kept original back. Data the new image changed in volumes (e.g. a
   database migration) stays changed, so a snapshot is still the safer net.
 - **No retry loop:** an image whose update was rolled back is not tried again for that
-  container; the next newer image is.
+  container, however many runs later; the next newer image is.
 - **Needs** helper 5, and `docker compose` (Debian: `docker-compose`) for compose
   projects.
 

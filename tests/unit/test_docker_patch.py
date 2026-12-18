@@ -7,6 +7,7 @@ import pytest
 from aptwarden import docker
 from aptwarden.snapshot import NoSnapshots
 from aptwarden.state import State
+from aptwarden.transport import TransportError
 from tests.unit.test_patch_runner import (
     HELPER,
     FakeProvider,
@@ -45,6 +46,8 @@ class DockerHost(Host):
         self.pull_fails = pull_fails
         self.pulled = False
         self.up_fails = None
+        self.up_lost = False
+        self.check_refuses = ""
         self.containers = {"web-nginx-1": ("web", "nginx", "nginx:1.27", OLD),
                            "web-db-1": ("web", "db", "postgres:16", DB)}
         self.images = {OLD: ["nginx@" + D_OLD], NEW: ["nginx@" + D_NEW],
@@ -76,6 +79,15 @@ class DockerTransport(ScriptedTransport):
             return CommandResult(argv, rc, out, err)
 
         sub, args = argv[4], argv[5:]
+        if h.up_lost and sub == "up":
+            h.containers[args[1]] = h.containers[args[1]][:3] + (NEW,)
+            h.containers[f"{args[1]}.aptw-{args[2]}"] = ("", "", "nginx:1.27", OLD)
+            h.healthy = False
+            raise TransportError("ssh: connection lost")
+        if sub == "check":
+            if h.check_refuses:
+                return ok(rc=2, err=f"aptwarden-helper: {h.check_refuses}\n")
+            return ok()
         if sub == "list":
             return ok(h.listing())
         if sub == "targets":
@@ -294,14 +306,71 @@ def test_single_container_reverted_without_snapshot(state):
     assert h.containers == {"app": ("", "", "nginx:1.27", OLD)}
 
 
-def test_single_container_put_back_by_the_helper_is_not_reverted(state):
+def test_single_container_put_back_by_the_helper_is_an_abort(state):
     h = single_host()
     h.up_fails = 2
+    result, provider = run_docker(state, h)
+    assert result.status == "aborted", result.reason
+    assert result.reason == ("docker update of app refused, nothing changed: port is "
+                             "already allocated; app was put back")
+    assert result.docker_items[0]["applied"] is False and not result.docker_changed
+    assert docker_calls(h, "revert") == [] and not provider.rolled_back
+
+
+def test_single_container_failing_after_another_update_rolls_back(state):
+    h = single_host()
+    h.targets += "APTWARDEN-TARGET: container zeta\n"
+    h.containers["zeta"] = ("", "", "nginx:1.27", OLD)
+    real = DockerTransport.run
+
+    def run(self, argv, timeout=None):
+        if argv[4:6] == ["up", "container"] and argv[6] == "zeta":
+            from aptwarden.transport import CommandResult
+            self.h.calls.append(argv)
+            return CommandResult(argv, 2, "", "zeta was started with --rm")
+        return real(self, argv, timeout)
+
+    DockerTransport.run = run
+    try:
+        result, _ = run_docker(state, h, provider=NoSnapshots())
+    finally:
+        DockerTransport.run = real
+    assert result.status == "rolled-back", result.reason
+    assert docker_calls(h, "revert") == [["revert", "container", "app", result.run_id]]
+
+
+def test_a_lost_connection_during_up_still_reverts(state):
+    h = single_host()
+    h.up_lost = True
     result, _ = run_docker(state, h, provider=NoSnapshots())
     assert result.status == "rolled-back", result.reason
-    assert "port is already allocated" in result.reason
-    assert result.docker_items[0]["applied"] is False
-    assert docker_calls(h, "revert") == []
+    assert "connection lost" in result.reason
+    assert result.docker_items[0]["applied"] is True
+    assert docker_calls(h, "revert") == [["revert", "container", "app", result.run_id]]
+    assert h.containers == {"app": ("", "", "nginx:1.27", OLD)}
+
+
+def test_containers_the_helper_would_refuse_are_skipped_before_the_snapshot(state):
+    h = single_host()
+    h.check_refuses = "app was started with --rm"
+    result, provider = run_docker(state, h)
+    assert result.status == "nothing-to-do"
+    assert result.reason == "app: app was started with --rm"
+    assert docker_calls(h, "check") == [["check", "container", "app"]]
+    assert docker_calls(h, "pull") == [] and not provider.snaps
+
+
+def test_a_failed_image_stays_blocked_after_many_runs(state):
+    h = nginx_host(break_on_update=True)
+    first, _ = run_docker(state, h, provider=NoSnapshots())
+    assert first.status == "rolled-back"
+    for i in range(120):  # a long history of runs with nothing to do
+        state.save_patch(f"r{i:03d}", "web01", "nothing-to-do", f"2026-12-19T{i // 60:02d}:"
+                         f"{i % 60:02d}:00+00:00", {"status": "nothing-to-do", "reason": ""})
+    h.healthy = True
+    h.calls.clear()
+    again, _ = run_docker(state, h, provider=NoSnapshots())
+    assert again.status == "nothing-to-do" and docker_calls(h, "pull") == []
 
 
 def test_stopped_single_containers_are_skipped(state):
@@ -460,11 +529,12 @@ def test_helper_pull_and_up(tmp_path):
     (("pull", "compose", "web"), "usage: docker pull compose PROJECT SERVICE"),
     (("up", "container", "app", "a/b"), "invalid token: a/b"),
     (("up", "container", "nope", "x"), "container nope is not listed"),
-    (("pull", "container", "app", "x"), "usage: docker list|targets|pull|up|revert"),
+    (("pull", "container", "app", "x"), "usage: docker list|targets|check|pull|up|revert"),
+    (("check", "container", "nope"), "container nope is not listed"),
     (("pull", "compose", "../etc", "x"), "invalid name: ../etc"),
     (("revert", "compose", "web", "nginx=sha256:abc"), "invalid image id"),
     (("revert", "compose", "web", "nginx=latest"), "invalid image id"),
-    (("rm", "compose", "web"), "usage: docker list|targets|pull|up|revert"),
+    (("rm", "compose", "web"), "usage: docker list|targets|check|pull|up|revert"),
 ])
 def test_helper_docker_refusals(tmp_path, args, error):
     r, calls, _ = compose_helper(tmp_path, with_root(targets_line(), tmp_path), *args)
@@ -555,3 +625,19 @@ def test_helper_pull_container(tmp_path, inspect_name, error):
         assert [c.split(": ", 1)[1] for c in pulls] == ["pull --quiet -- nginx:1.27"]
     else:
         assert r.returncode == 2 and error in r.stderr and pulls == []
+
+
+def test_status_page_does_not_count_kept_containers(make_config):
+    from aptwarden.state import HostRecord
+    from aptwarden.statuspage import image_updates
+
+    h = single_host()
+    h.containers["app.aptw-run1"] = ("", "", "nginx:1.27", OLD)
+    h.containers["app"] = ("", "", "nginx:1.27", NEW)
+    inv = docker_inventory(h)
+    h.images[NEW] = ["nginx@" + D_NEW]
+    rec = HostRecord("r1", "web01", None, True, None, {"docker": inv.docker.summary()}, [],
+                     "2026-12-18T10:00:00+00:00")
+    assert image_updates(rec) == []
+    assert [c["name"] for c in inv.docker.summary()["containers"] if c.get("backup")] == [
+        "app.aptw-run1"]

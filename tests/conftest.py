@@ -34,8 +34,9 @@ class FakeHttp:
         self.routes = dict(routes or {})
         self.calls: list[tuple[str, str, dict, bytes | None]] = []
 
-    def request(self, method, url, *, headers=None, data=None, retries=None):
+    def request(self, method, url, *, headers=None, data=None, retries=None, redirects=True):
         self.calls.append((method, url, headers or {}, data))
+        self.redirects = redirects
         route = self.routes.get((method, url))
         if route is None:  # keys ending in "*" match by prefix
             route = next((r for (m, u), r in self.routes.items()

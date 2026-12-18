@@ -370,7 +370,10 @@ id). The program:
 
 - refuses what it cannot recreate faithfully: compose or swarm containers, `--rm`,
   legacy links, a container in another one's network namespace, one whose network, PID
-  or IPC namespace other containers join (they would lose it), stopped containers;
+  or IPC namespace other containers join (they would lose it), stopped containers.
+  `docker check container NAME` runs these checks alone (read only) while the run is
+  planned, so a refused container is skipped before pull and snapshot; a refusal at
+  `up` that changed nothing on the host ends the run as aborted, without a rollback;
 - builds the create request from `Config` and `HostConfig` minus what the old image
   set (environment entries, command and entrypoint, labels, exposed ports, volumes,
   healthcheck, ... equal to the old image's), so the new image's defaults apply; binds
@@ -384,7 +387,12 @@ id). The program:
 - `revert` removes the new container and puts the kept one back with the restart
   policy the new one had.
 
-Kept containers (`NAME.aptw-…`) are no update candidates in the inventory.
+Kept containers (`NAME.aptw-…`) are no update candidates in the inventory, nor in
+the status page's image update count.
+
+Registry requests never follow redirects: the bearer token must not reach another
+host, and a redirect target is not on the allowlist. A redirect is reported as an
+error of that image's update check.
 
 The `docker` healthcheck requires 10 seconds of uptime (from the container's
 `StartedAt` and the host's clock in the listing): a container in a restart loop is

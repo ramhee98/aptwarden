@@ -275,6 +275,16 @@ def test_up_refuses(over, error):
     assert fake.containers == before
 
 
+def test_check_is_read_only():
+    fake = FakeDocker([container()])
+    assert R.check(api(fake), "app", "-")["Name"] == "/app"
+    assert {m for m, *_ in fake.calls} == {"GET"}
+    fake = FakeDocker([container(HostConfig__AutoRemove=True)])
+    with pytest.raises(R.Refused, match="started with --rm"):
+        R.check(api(fake), "app", "-")
+    assert {m for m, *_ in fake.calls} == {"GET"}
+
+
 def test_up_refuses_when_another_container_joins_its_namespace():
     sidecar = container("sidecar", HostConfig__NetworkMode="container:app")
     fake = FakeDocker([container(), sidecar])
@@ -367,6 +377,8 @@ def test_helper_up_and_revert_over_the_socket(tmp_path):
                               text=True, env=env, timeout=60)
 
     try:
+        r = helper_run("check", "container", "app")
+        assert r.returncode == 0 and r.stdout == "", r.stderr
         r = helper_run("up", "container", "app", "run1")
         assert r.returncode == 0, r.stderr
         assert r.stdout == "APTWARDEN-RECREATED: app app.aptw-run1\n"

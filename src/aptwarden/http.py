@@ -66,9 +66,11 @@ class HttpClient:
         headers: dict[str, str] | None = None,
         data: bytes | None = None,
         retries: int | None = None,
+        redirects: bool = True,
     ) -> Response:
         """Send a request. Every HTTP status is returned as a Response; only
-        network failures (after retries) raise HttpError."""
+        network failures (after retries) raise HttpError. ``redirects=False``
+        returns a redirect as it is instead of following it."""
         if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
             # urllib would also open file:// and ftp:// URLs from the configuration
             raise HttpError(url, "only http and https URLs are allowed")
@@ -81,7 +83,8 @@ class HttpClient:
             req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
             try:
                 # the scheme is checked above (bandit B310)
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:  # nosec B310
+                opener = urllib.request.urlopen if redirects else _NO_REDIRECTS.open
+                with opener(req, timeout=self.timeout) as r:  # nosec B310
                     resp = self._response(url, r.status, r, r.headers)
             except urllib.error.HTTPError as e:
                 with e:
@@ -113,6 +116,14 @@ class HttpClient:
             data=json.dumps(payload).encode(),
             **kw,
         )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises the 3xx as an HTTPError: returned as a Response
+
+
+_NO_REDIRECTS = urllib.request.build_opener(_NoRedirect)
 
 
 def _lower(headers) -> dict[str, str]:
