@@ -36,6 +36,15 @@ commits.
   pointed back at the previous images and the services recreated. An image whose update
   was rolled back is not tried again. Mails, the status page and `aptwarden patches`
   list the updated containers.
+- **Single containers are updated too** (`container NAME` in
+  `/etc/aptwarden/docker-targets`). The helper recreates the container from its own
+  configuration, leaving to the new image what the old image set, keeps anonymous
+  volumes, networks, aliases and fixed addresses, and keeps the old container stopped as
+  `NAME.aptw-RUN` for the rollback until the next update. It refuses containers it
+  cannot recreate faithfully (`--rm`, legacy links, shared namespaces, compose or
+  swarm). Needs `python3` on the host.
+- The `docker` healthcheck needs a container to run for 10 seconds without a restart,
+  so a container that crashes in a loop is no longer seen as up right after its start.
 
 ## 0.12.0 (2026-12-18)
 

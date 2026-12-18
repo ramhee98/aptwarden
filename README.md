@@ -27,10 +27,10 @@ Where you allow it, aptwarden also patches, behind a staged safety net:
 > - a static status page
 > - Ubuntu hosts, including Ubuntu Pro fixes (see [Ubuntu hosts](#ubuntu-hosts))
 >
-> - Docker containers: which run an outdated image for their tag (see
->   [Docker containers](#docker-containers))
+> - Docker containers: which run an outdated image for their tag, and updating them
+>   (compose projects and single containers, see [Docker containers](#docker-containers))
 >
-> Updating Docker containers and scanning images for vulnerabilities are planned. See
+> Scanning container images for vulnerabilities is planned. See
 > [docs/architecture.md](docs/architecture.md).
 
 ## How it works
@@ -156,10 +156,11 @@ hosts:
   built or loaded on the host (no registry digest) as local; neither is checked.
 - **Updating** is opt-in per host and per compose project, see below.
 
-#### Updating compose projects
+#### Updating containers
 
 With `docker.update: true` and `patch` in `policy.modes`, patch runs recreate the
-containers of compose services that have a newer image for their tag:
+containers that have a newer image for their tag: services of compose projects and
+single containers (`docker run`):
 
 ```yaml
 hosts:
@@ -169,15 +170,18 @@ hosts:
     policy: {modes: [report, dry-run, patch], window: ["Sun 03:00-05:00"]}
     healthchecks:
       - docker: web/*
+      - docker: vaultwarden
       - http: https://web.example.org/healthz
 ```
 
-On the host, list each project aptwarden may update in `/etc/aptwarden/docker-targets`
+On the host, list what aptwarden may update in `/etc/aptwarden/docker-targets`
 (root-owned, not writable by others):
 
 ```
 # compose PROJECT DIRECTORY
 compose web /srv/web
+# container NAME
+container vaultwarden
 ```
 
 - **Root-only projects:** the directory, every directory above it, the compose files
@@ -187,19 +191,29 @@ compose web /srv/web
   aptwarden's helper to run anything. Files the compose file includes (`include:`,
   `extends:`, `env_file:`) should be root-only too. `aptwarden patch --dry-run` notes
   projects the host refuses and why.
-- **The flow:** `docker compose pull` of the services with a newer image (the running
-  containers stay as they are), the snapshot, `docker compose up --detach --no-build
-  --pull never --no-deps` for exactly these services, a check that each of them runs a
+- **The flow:** pull the newer images (the running containers stay as they are), the
+  snapshot, recreate exactly the containers with a newer image, check that each runs a
   new image of its repository, then the healthchecks. Package updates of the same run
-  come first, so one snapshot covers both.
+  come first, so one snapshot covers both. Compose services are recreated with
+  `docker compose up --detach --no-build --pull never --no-deps SERVICE...`.
+- **Single containers** are recreated from their own configuration: what was given
+  to `docker run` (environment, ports, volumes, networks with aliases and fixed
+  addresses, restart policy, labels, healthcheck, ...) is kept; what the old image set
+  (its environment, command, labels, ...) comes from the new image. Anonymous volumes
+  keep their data. The old container is stopped, renamed `NAME.aptw-RUN` with restart
+  policy `no` and kept until the next update. aptwarden refuses containers started with
+  `--rm` or legacy `--link`, containers in another container's network namespace or
+  whose namespaces others join, stopped containers, and containers of compose or swarm.
+  Needs `python3` on the host.
 - **Rollback:** to the snapshot, like packages. Without a snapshot provider, Docker
-  updates do not need `allow_without_snapshot`: aptwarden points each service's tag
-  back at its previous image and recreates it. Data the new image changed in volumes
-  (e.g. a database migration) stays changed, so a snapshot is still the safer net.
+  updates do not need `allow_without_snapshot`: aptwarden points each compose
+  service's tag back at its previous image and recreates it, and puts a single
+  container's kept original back. Data the new image changed in volumes (e.g. a
+  database migration) stays changed, so a snapshot is still the safer net.
 - **No retry loop:** an image whose update was rolled back is not tried again for that
-  service; the next newer image is.
-- **Needs** helper 5 and `docker compose` (Debian: `docker-compose`) on the host.
-  Single containers (`docker run`) are not updated yet.
+  container; the next newer image is.
+- **Needs** helper 5, and `docker compose` (Debian: `docker-compose`) for compose
+  projects.
 
 ## Requirements
 
@@ -964,8 +978,10 @@ findings are below the policy's threshold.
 
 ### Docker healthchecks
 
-A `docker` check passes when the containers it names run and, if they have a Docker
-healthcheck, are `healthy` (`starting` counts as not yet, so the retries wait for it):
+A `docker` check passes when the containers it names have been running for 10 seconds
+without a restart and, if they have a Docker healthcheck, are `healthy` (`starting`
+counts as not yet, so the retries wait for it). Right after a start, a container that
+crashes in a loop with a restart policy looks like any other; the 10 seconds catch it:
 
 ```yaml
 healthchecks:
@@ -1384,9 +1400,9 @@ web01  192.0.2.10  Debian 13.1 (trixie)  249 packages  scanned 2026-10-22T13:18:
   are both reported as `no-fix` (only Canonical's much larger VEX data tells them
   apart).
 - **No CVSS v4 calculation yet:** v4-only CVEs need NVD for a score.
-- **Docker:** aptwarden reports containers with a newer image for their tag, but does
-  not update them yet, does not scan images for vulnerabilities (planned as a Trivy
-  plugin) and cannot ask private registries.
+- **Docker:** aptwarden does not scan images for vulnerabilities yet (planned with
+  Trivy) and cannot ask private registries. A rollback without a snapshot does not
+  revert data in volumes.
 - **PVE nodes are report-only by design:** Proxmox requires `apt full-upgrade`, and
   a node cannot snapshot itself.
 - **`enforce_block: pin` pins only what apt already lists:** a blocked version

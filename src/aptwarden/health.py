@@ -386,8 +386,7 @@ def _docker(name: str, check: dict, transport: Transport) -> CheckResult:
     found = docker.select(inv, check["docker"])
     if not found:
         return CheckResult(name, False, "no such container")
-    bad = [f"{c.name} {c.state}" + (f", {c.health}" if c.health else "")
-           for c in found if not docker.healthy(c)]
+    bad = [docker.health_detail(c) for c in found if not docker.healthy(c)]
     return CheckResult(name, not bad, "; ".join(bad))
 
 

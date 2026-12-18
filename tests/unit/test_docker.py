@@ -202,7 +202,8 @@ def test_helper_docker_list(tmp_path):
     r = run_helper(tmp_path, "docker", "list", docker_script=script)
     assert r.returncode == 0, r.stderr
     lines = r.stdout.splitlines()
-    assert lines[0] == "APTWARDEN-DOCKER: 1 containers=2"
+    assert re.fullmatch(r"APTWARDEN-DOCKER: 1 containers=2 now=\d{4}-\d\d-\d\dT[\d:]{8}Z",
+                        lines[0])
     calls = log.read_text().splitlines()
     assert calls[0] == "container ls --all --quiet --no-trunc"
     assert calls[1].startswith("container inspect --format C {")
@@ -238,7 +239,7 @@ def test_helper_formats_are_json_templates():
 def test_helper_docker_list_without_containers(tmp_path):
     _, script = fake_docker(tmp_path, "", "")
     r = run_helper(tmp_path, "docker", "list", docker_script=script)
-    assert r.returncode == 0 and r.stdout == "APTWARDEN-DOCKER: 1 containers=0\n"
+    assert r.returncode == 0 and r.stdout.startswith("APTWARDEN-DOCKER: 1 containers=0 now=")
     assert parse_list(r.stdout).containers == []
 
 
@@ -532,3 +533,27 @@ def test_docker_healthcheck_selector_is_validated(make_config, bad):
 
     with pytest.raises(ConfigError):
         make_config(hosts=[{"name": "h", "healthchecks": [{"docker": bad}]}])
+
+
+def test_uptime_and_crash_loops():
+    def listing(state, started):
+        return ("APTWARDEN-DOCKER: 1 containers=1 now=2026-12-18T09:40:00Z\n" + "C " + json.dumps({
+            "id": "f" * 64, "name": "/app", "image": "nginx:1.27", "image_id": "sha256:" + "1" * 64,
+            "state": state, "started": started, "health": None, "restart": "always",
+            "project": None, "service": None}) + "\n")
+
+    (c,) = docker.parse_list(listing("running", "2026-12-18T09:39:57.123456789Z")).containers
+    assert c.uptime == 3 and not docker.healthy(c)  # the fraction is cut off
+    assert docker.health_detail(c) == "app running for 3s only"
+    (c,) = docker.parse_list(listing("running", "2026-12-18T09:39:50Z")).containers
+    assert c.uptime == 10 and docker.healthy(c)
+    (c,) = docker.parse_list(listing("exited", "2026-12-18T09:39:50Z")).containers
+    assert c.uptime is None and not docker.healthy(c)
+    assert docker.health_detail(c) == "app exited"
+    for started in ("0001-01-01T00:00:00Z", "garbage", None):
+        (c,) = docker.parse_list(listing("running", started)).containers
+        assert c.uptime is None and docker.healthy(c)
+    # helper output without "now" (a copy of helper 5 from before)
+    old = listing("running", "2026-12-18T09:39:59Z").replace(" now=2026-12-18T09:40:00Z", "")
+    (c,) = docker.parse_list(old).containers
+    assert c.uptime is None and docker.healthy(c)

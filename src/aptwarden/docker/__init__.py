@@ -16,6 +16,7 @@ import json
 import logging
 import re
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 
 from aptwarden.log import safe
 from aptwarden.transport import Transport, TransportError
@@ -148,6 +149,7 @@ class Container:
     update: str = UNCHECKED
     update_note: str = ""
     latest_digest: str | None = None  # the registry's digest for the tag, if asked
+    uptime: int | None = None  # seconds since its last start, when listed
 
     @property
     def ref(self) -> ImageRef | None:
@@ -160,6 +162,14 @@ class Container:
     def label(self) -> str:
         return f"{self.project}/{self.service} ({self.name})" if self.project else self.name
 
+    @property
+    def backup(self) -> bool:
+        """Kept by an update of a single container (NAME.aptw-RUN), for a revert."""
+        return BACKUP_NAME.fullmatch(self.name) is not None and not self.project
+
+
+BACKUP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.aptw-[A-Za-z0-9-]{1,40}")
+
 
 @dataclass
 class DockerInventory:
@@ -170,7 +180,7 @@ class DockerInventory:
     listed: int = 0  # containers docker listed before inspecting them
 
     def updates(self) -> list[Container]:
-        return [c for c in self.containers if c.update == AVAILABLE]
+        return [c for c in self.containers if c.update == AVAILABLE and not c.backup]
 
     def summary(self) -> dict:
         d: dict = {"containers": [_container_summary(c) for c in self.containers],
@@ -207,7 +217,7 @@ class DockerInventory:
 
 def _container_summary(c: Container) -> dict:
     d = asdict(c)
-    for key in ("health", "latest_digest"):
+    for key in ("health", "latest_digest", "uptime"):
         if d[key] is None:
             del d[key]
     for key in ("project", "service", "update_note", "restart"):
@@ -273,7 +283,20 @@ def _image(obj: dict) -> Image:
                  arch=_str(obj, "arch", _PLATFORM, allow_empty=True))
 
 
-_HEADER = re.compile(r"APTWARDEN-DOCKER: (\d+) containers=(\d+)")
+_HEADER = re.compile(r"APTWARDEN-DOCKER: (\d+) containers=(\d+)(?: now=(\S+))?")
+# RFC 3339 as Docker writes it (nanoseconds), "0001-01-01T00:00:00Z" if never started
+_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:\d\d)")
+# a container counts as up only after running this long without a restart: right
+# after a start, one that crashes in a loop looks like any other
+MIN_UPTIME = 10
+
+
+def _time(text: object) -> datetime | None:
+    m = _TIME.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        return None
+    t = datetime.fromisoformat(m.group(1) + m.group(2).replace("Z", "+00:00"))
+    return t if t.year > 1 else None
 
 
 def parse_list(text: str) -> DockerInventory:
@@ -286,6 +309,7 @@ def parse_list(text: str) -> DockerInventory:
     if header.group(1) != PROTOCOL:
         raise DockerListError(f"unsupported docker list format {header.group(1)}")
     inv = DockerInventory(listed=int(header.group(2)))
+    now = _time(header.group(3))
     if inv.listed > MAX_CONTAINERS:
         raise DockerListError(f"{inv.listed} containers, at most {MAX_CONTAINERS} supported")
     skipped = 0
@@ -302,7 +326,11 @@ def parse_list(text: str) -> DockerInventory:
             if kind == "C":
                 if len(inv.containers) >= MAX_CONTAINERS:
                     raise ValueError("too many containers")
-                inv.containers.append(_container(obj))
+                c = _container(obj)
+                started = _time(obj.get("started"))
+                if now and started and c.state == "running":
+                    c.uptime = max(0, int((now - started).total_seconds()))
+                inv.containers.append(c)
             else:
                 image = _image(obj)
                 inv.images[image.id] = image
@@ -355,8 +383,17 @@ def select(inv: DockerInventory, selector: str) -> list[Container]:
 
 
 def healthy(c: Container) -> bool:
-    """Running, and healthy if the container has a healthcheck."""
-    return c.state == "running" and c.health in (None, "healthy", "none")
+    """Running for MIN_UPTIME seconds at least, and healthy if the container has a
+    healthcheck."""
+    return c.state == "running" and c.health in (None, "healthy", "none") \
+        and (c.uptime is None or c.uptime >= MIN_UPTIME)
+
+
+def health_detail(c: Container) -> str:
+    detail = f"{c.name} {c.state}" + (f", {c.health}" if c.health else "")
+    if c.state == "running" and c.uptime is not None and c.uptime < MIN_UPTIME:
+        detail += f" for {c.uptime}s only"
+    return detail
 
 
 def classify(inv: DockerInventory, allowed_registries: set[str]) -> dict[str, ImageRef]:

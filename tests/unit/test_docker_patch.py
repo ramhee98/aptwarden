@@ -44,6 +44,7 @@ class DockerHost(Host):
         self.stay_old = stay_old
         self.pull_fails = pull_fails
         self.pulled = False
+        self.up_fails = None
         self.containers = {"web-nginx-1": ("web", "nginx", "nginx:1.27", OLD),
                            "web-db-1": ("web", "db", "postgres:16", DB)}
         self.images = {OLD: ["nginx@" + D_OLD], NEW: ["nginx@" + D_NEW],
@@ -83,6 +84,20 @@ class DockerTransport(ScriptedTransport):
             if h.pull_fails:
                 return ok(rc=1, err="Error response from daemon: manifest unknown")
             h.pulled = True
+            return ok()
+        if sub in ("up", "revert") and args[0] == "container":
+            name, token = args[1], args[2]
+            p, svc, ref, image = h.containers[name]
+            if sub == "up":
+                if h.up_fails is not None:
+                    return ok(rc=h.up_fails, err="port is already allocated; app was put back")
+                h.containers[f"{name}.aptw-{token}"] = (p, svc, ref, image)
+                h.containers[name] = (p, svc, ref, NEW)
+                if h.break_on_update:
+                    h.healthy = False
+            else:
+                h.containers[name] = h.containers.pop(f"{name}.aptw-{token}")
+                h.healthy = True
             return ok()
         if sub == "up":
             project, services = args[1], args[2:]
@@ -250,12 +265,55 @@ def test_packages_and_containers_without_snapshot_reverts_only_containers(state)
     assert docker_calls(h, "revert")
 
 
-def test_single_containers_are_skipped_for_now(state):
-    h = nginx_host(targets=TARGETS + "APTWARDEN-TARGET: container app\n")
+def single_host(**kw):
+    h = nginx_host(targets="APTWARDEN-TARGETS: 1\nAPTWARDEN-TARGET: container app\n", **kw)
     h.containers = {"app": ("", "", "nginx:1.27", OLD)}
+    return h
+
+
+def test_update_a_single_container(state):
+    h = single_host()
     result, _ = run_docker(state, h)
-    assert result.status == "nothing-to-do"
-    assert "app: single containers are not updated yet" in result.reason
+    assert result.status == "patched", result.reason
+    assert result.reason == "updated app"
+    run_id = result.run_id
+    assert docker_calls(h, "pull") == [["pull", "container", "app"]]
+    assert docker_calls(h, "up") == [["up", "container", "app", run_id]]
+    assert result.docker_items[0]["applied"] is True
+    # the kept container is no update candidate
+    inv = docker_inventory(h)
+    assert [c.name for c in inv.docker.updates()] == []
+    assert any(c.backup for c in inv.docker.containers)
+
+
+def test_single_container_reverted_without_snapshot(state):
+    h = single_host(break_on_update=True)
+    result, _ = run_docker(state, h, provider=NoSnapshots())
+    assert result.status == "rolled-back", result.reason
+    assert docker_calls(h, "revert") == [["revert", "container", "app", result.run_id]]
+    assert h.containers == {"app": ("", "", "nginx:1.27", OLD)}
+
+
+def test_single_container_put_back_by_the_helper_is_not_reverted(state):
+    h = single_host()
+    h.up_fails = 2
+    result, _ = run_docker(state, h, provider=NoSnapshots())
+    assert result.status == "rolled-back", result.reason
+    assert "port is already allocated" in result.reason
+    assert result.docker_items[0]["applied"] is False
+    assert docker_calls(h, "revert") == []
+
+
+def test_stopped_single_containers_are_skipped(state):
+    h = single_host()
+    listing = h.listing
+
+    def stopped():
+        return listing().replace('"state": "running"', '"state": "exited"')
+
+    h.listing = stopped
+    result, _ = run_docker(state, h)
+    assert result.status == "nothing-to-do" and result.reason == "app: not running (exited)"
 
 
 def test_parse_targets():
@@ -273,7 +331,8 @@ def test_parse_targets():
 
 # --- the helper's targets, pull, up and revert ---------------------------------------
 
-def compose_helper(tmp_path, targets_text, *args, compose_ok=True, prepare=None):
+def compose_helper(tmp_path, targets_text, *args, compose_ok=True, prepare=None,
+                   inspect_name="/app nginx:1.27\n"):
     """Run the real helper's docker commands with a fake docker and a targets file in
     tmp_path. The fake reads its answers from files and logs "pwd: args"."""
     import subprocess
@@ -299,13 +358,18 @@ def compose_helper(tmp_path, targets_text, *args, compose_ok=True, prepare=None)
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
     (data / "compose-rc").write_text("0" if compose_ok else "1")
+    (data / "inspect-name").write_text(inspect_name)
     fake = bin_dir / "docker"
     fake.write_text(f"""#!/bin/sh
 printf '%s: %s\\n' "$(pwd)" "$*" >> '{log}'
 case "$1 $2" in
     "compose version") exit "$(cat '{data}/compose-rc')" ;;
     "container ls") echo {"f" * 64} ;;
-    "container inspect") echo nginx:1.27 ;;
+    "container inspect")
+        case "$4" in
+            *.Name*) cat '{data}/inspect-name' ;;
+            *) echo nginx:1.27 ;;
+        esac ;;
     "image inspect") echo "$5" ;;
 esac
 exit 0
@@ -394,7 +458,9 @@ def test_helper_pull_and_up(tmp_path):
     (("pull", "compose", "other", "nginx"), "compose other is not listed"),
     (("pull", "compose", "web", "-d"), "invalid service: -d"),
     (("pull", "compose", "web"), "usage: docker pull compose PROJECT SERVICE"),
-    (("up", "container", "app", "x"), "usage: docker up compose"),
+    (("up", "container", "app", "a/b"), "invalid token: a/b"),
+    (("up", "container", "nope", "x"), "container nope is not listed"),
+    (("pull", "container", "app", "x"), "usage: docker list|targets|pull|up|revert"),
     (("pull", "compose", "../etc", "x"), "invalid name: ../etc"),
     (("revert", "compose", "web", "nginx=sha256:abc"), "invalid image id"),
     (("revert", "compose", "web", "nginx=latest"), "invalid image id"),
@@ -472,3 +538,20 @@ def test_docker_updates_in_mails_status_page_and_history(make_config, capsys):
     state.close()
     cli.cmd_patches(SimpleNamespace(host="web01", limit=5), cfg)
     assert "    container web-nginx-1 nginx:1.27" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("inspect_name, error", [
+    ("/app nginx:1.27\n", None),
+    ("/app-other nginx:1.27\n", "no container named app"),
+    ("/app nginx:1.27;id\n", "app: unexpected image reference nginx:1.27;id"),
+    ("/app --config=/x\n", "app: unexpected image reference --config=/x"),
+])
+def test_helper_pull_container(tmp_path, inspect_name, error):
+    r, calls, _ = compose_helper(tmp_path, with_root(targets_line(), tmp_path), "pull",
+                                 "container", "app", inspect_name=inspect_name)
+    pulls = [c for c in calls if ": pull " in c]
+    if error is None:
+        assert r.returncode == 0, r.stderr
+        assert [c.split(": ", 1)[1] for c in pulls] == ["pull --quiet -- nginx:1.27"]
+    else:
+        assert r.returncode == 2 and error in r.stderr and pulls == []

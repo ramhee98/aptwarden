@@ -362,7 +362,33 @@ The (service, reference, digest) of an update that failed in a run without packa
 changes is not tried again, so an hourly patch timer does not recreate a service every
 hour; the next newer image is tried.
 
-Single containers (`docker run`) are the next step.
+**Single containers** (`container NAME` in the targets file) have no file that
+describes them, so the helper recreates them from their own inspect data, with a small
+stdlib Python program embedded in the helper (`python3 -I -`, talking to the Engine API
+on the local socket). The caller names only a listed container and a token (the run
+id). The program:
+
+- refuses what it cannot recreate faithfully: compose or swarm containers, `--rm`,
+  legacy links, a container in another one's network namespace, one whose network, PID
+  or IPC namespace other containers join (they would lose it), stopped containers;
+- builds the create request from `Config` and `HostConfig` minus what the old image
+  set (environment entries, command and entrypoint, labels, exposed ports, volumes,
+  healthcheck, ... equal to the old image's), so the new image's defaults apply; binds
+  the anonymous volumes of the old container by name so their data stays; keeps every
+  network with aliases, fixed addresses and MAC addresses (API 1.44+);
+- removes containers kept by earlier updates, but only while the current one runs
+  healthy; stops the container, renames it `NAME.aptw-TOKEN`, sets its restart policy
+  to `no` (a stopped container with `always` would come back after a daemon restart),
+  creates and starts the new one; on any error it puts the old one back itself (exit
+  2: nothing changed);
+- `revert` removes the new container and puts the kept one back with the restart
+  policy the new one had.
+
+Kept containers (`NAME.aptw-…`) are no update candidates in the inventory.
+
+The `docker` healthcheck requires 10 seconds of uptime (from the container's
+`StartedAt` and the host's clock in the listing): a container in a restart loop is
+"running" for a moment after each start.
 
 ## Custom definitions
 
@@ -484,4 +510,4 @@ from systemd credentials (`*_file` keys) and never stored inline. On the target 
    integration tests.
 5. Static status page (done). Later: Trivy plugin for Docker images.
 6. Docker: inventory and newer images per tag, `docker` healthcheck, updating compose
-   projects (done). Next: single containers, then Trivy.
+   projects and single containers (done). Next: Trivy.

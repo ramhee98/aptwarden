@@ -492,8 +492,9 @@ class PatchRunner:
         result.notes += [f"{docker.TARGETS_FILE}: {p}" for p in allowed.problems]
         docker.allow(planned, allowed)
         for target in planned:
-            if target.kind == "container" and not target.skipped:
-                target.skipped = "single containers are not updated yet"
+            if target.kind == "container" and not target.skipped \
+                    and target.containers[0].state != "running":
+                target.skipped = f"not running ({target.containers[0].state})"
         active = [x for x in planned if not x.skipped]
         result.docker_items = [x.to_dict() for x in active]
         result.docker_skipped = [x.to_dict() for x in planned if x.skipped]
@@ -513,8 +514,8 @@ class PatchRunner:
             return
         result.stage = "pull"
         for x in targets:
-            r = self._helper(t, host, "docker", "pull", "compose", x.name, *x.services,
-                             timeout=1800)
+            what = x.services if x.kind == "compose" else []
+            r = self._helper(t, host, "docker", "pull", x.kind, x.name, *what, timeout=1800)
             if not r.ok:
                 raise PatchAbort(f"docker pull {x.name} failed, nothing changed: "
                                  + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
@@ -526,11 +527,19 @@ class PatchRunner:
             return
         result.stage = "docker"
         result.docker_changed = True
+        items = {(i["kind"], i["name"]): i for i in result.docker_items}
         for x in targets:
-            r = self._helper(t, host, "docker", "up", "compose", x.name, *x.services,
-                             timeout=1800)
+            if x.kind == "compose":
+                r = self._helper(t, host, "docker", "up", "compose", x.name, *x.services,
+                                 timeout=1800)
+            else:
+                # the old container is kept as NAME.aptw-RUN for a revert
+                r = self._helper(t, host, "docker", "up", "container", x.name, result.run_id,
+                                 timeout=1800)
+            # exit 2: refused, or the helper put the old container back itself
+            items[(x.kind, x.name)]["applied"] = r.ok or r.returncode != 2
             if not r.ok:
-                raise TransportError(f"docker compose up {x.name} failed: "
+                raise TransportError(f"docker update of {x.label} failed: "
                                      + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
         inv = docker.collect(t, host.ssh.helper)
         if inv.error:
@@ -589,11 +598,14 @@ class PatchRunner:
         changed in volumes stays changed."""
         errors = []
         for item in result.docker_items:
-            if item["kind"] != "compose":
+            if item["kind"] == "compose":
+                args = sorted({f"{c['service']}={c['image_id']}" for c in item["containers"]})
+            elif item.get("applied"):
+                args = [result.run_id]  # puts NAME.aptw-RUN back
+            else:
                 continue
-            args = sorted({f"{c['service']}={c['image_id']}" for c in item["containers"]})
             try:
-                r = self._helper(t, host, "docker", "revert", "compose", item["name"], *args,
+                r = self._helper(t, host, "docker", "revert", item["kind"], item["name"], *args,
                                  timeout=1800)
             except TransportError as e:
                 errors.append(f"{item['name']}: {e}")

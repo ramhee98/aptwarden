@@ -4,6 +4,7 @@ Architecture: all
 Maintainer: ramhee98 <32970397+ramhee98@users.noreply.github.com>
 Depends: sudo, passwd, apt
 Recommends: needrestart
+Suggests: python3, docker-compose
 Section: admin
 Priority: optional
 Homepage: https://github.com/ramhee98/aptwarden

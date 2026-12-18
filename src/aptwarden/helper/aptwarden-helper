@@ -12,8 +12,10 @@
 # first simulates the transaction itself and refuses it if apt would install
 # anything that was not named with exactly that version, or remove anything.
 # docker list only reads: selected fields of the containers and their images.
-# docker pull/up/revert only act on compose projects listed in the root-only
-# /etc/aptwarden/docker-targets, whose directory and compose files are root-only.
+# docker pull/up/revert only act on compose projects and single containers
+# listed in the root-only /etc/aptwarden/docker-targets; a compose project's
+# directory and compose files must be root-only too. A single container is
+# recreated from its own configuration, the caller names only the container.
 set -eu
 set -f  # no globbing of arguments
 
@@ -21,6 +23,7 @@ HELPER_VERSION=5
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 DOCKER_TARGETS=/etc/aptwarden/docker-targets
+DOCKER_SOCKET=/var/run/docker.sock
 # root_only accepts paths owned by this uid, up to this directory
 ROOT_UID=0
 ROOT_TOP=/
@@ -29,6 +32,7 @@ ROOT_TOP=/
 if [ "$(id -u)" != 0 ] && [ -n "${APTWARDEN_HELPER_TESTBIN:-}" ]; then
     PATH=$APTWARDEN_HELPER_TESTBIN:$PATH
     DOCKER_TARGETS=${APTWARDEN_HELPER_TESTTARGETS:-$DOCKER_TARGETS}
+    DOCKER_SOCKET=${APTWARDEN_HELPER_TESTSOCKET:-$DOCKER_SOCKET}
     ROOT_UID=$(id -u)
     ROOT_TOP=${APTWARDEN_HELPER_TESTTOP:-/}
 fi
@@ -57,7 +61,7 @@ APT_OPTS="-q -y --only-upgrade --no-remove --no-install-recommends
 # Only these fields: never Config.Env, which often holds passwords. docker runs
 # the templates on the inspect JSON as maps, where a missing key (State.Health
 # without a healthcheck) is an error: optional keys go through index and with.
-DOCKER_CONTAINER_FORMAT='{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},"image_id":{{json .Image}},"state":{{json .State.Status}},"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}},"restart":{{json .HostConfig.RestartPolicy.Name}},"project":{{with .Config.Labels}}{{json (index . "com.docker.compose.project")}}{{else}}null{{end}},"service":{{with .Config.Labels}}{{json (index . "com.docker.compose.service")}}{{else}}null{{end}}}'
+DOCKER_CONTAINER_FORMAT='{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},"image_id":{{json .Image}},"state":{{json .State.Status}},"started":{{json .State.StartedAt}},"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}},"restart":{{json .HostConfig.RestartPolicy.Name}},"project":{{with .Config.Labels}}{{json (index . "com.docker.compose.project")}}{{else}}null{{end}},"service":{{with .Config.Labels}}{{json (index . "com.docker.compose.service")}}{{else}}null{{end}}}'
 DOCKER_IMAGE_FORMAT='{"id":{{json .Id}},"repo_tags":{{json .RepoTags}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"arch":{{json .Architecture}}}'
 
 check_packages() {
@@ -218,7 +222,11 @@ read_targets() {
                 echo "OK compose $2 $3"
             fi
         elif [ "$1" = container ] && [ "$#" -eq 2 ] && valid_name "$2"; then
-            echo "OK container $2"
+            if command -v python3 >/dev/null 2>&1; then
+                echo "OK container $2"
+            else
+                echo "PROBLEM $lineno container $2: python3 is needed to recreate single containers"
+            fi
         else
             echo "PROBLEM $lineno expected 'compose PROJECT DIRECTORY' or 'container NAME'"
         fi
@@ -313,6 +321,339 @@ revert_compose() {
     docker_compose up --detach --no-build --pull never --no-deps $services
 }
 
+valid_token() {
+    case "$1" in ''|*[!A-Za-z0-9-]*|[!A-Za-z0-9]*) return 1 ;; esac
+    [ "${#1}" -le 40 ]
+}
+
+# container_image NAME: the image reference the container was created with
+container_image() {
+    ref=$(docker container inspect --format '{{.Name}} {{.Config.Image}}' -- "$1") ||
+        die "no container named $1"
+    [ "${ref%% *}" = "/$1" ] || die "no container named $1"
+    ref=${ref#* }
+    case "$ref" in
+        ''|*[!A-Za-z0-9._:/@-]*|[!A-Za-z0-9]*) die "$1: unexpected image reference $ref" ;;
+    esac
+}
+
+# recreate up|revert NAME TOKEN: see the comment at the top of the program.
+recreate() {
+    command -v python3 >/dev/null 2>&1 || {
+        echo "python3 not installed: needed to recreate single containers" >&2
+        exit 3
+    }
+    python3 -I - "$DOCKER_SOCKET" "$@" <<'PYTHON'
+# Recreates one single container (docker run, not compose) with the image its
+# reference points to now, from the container's own configuration: the caller
+# chooses nothing but the listed container's name. Values the old image set
+# (environment, command, labels, ...) are left to the new image. The old
+# container is stopped, renamed NAME.aptw-TOKEN and kept for a revert.
+# Exit 2: refused or put back, nothing changed. Exit 1: putting it back failed.
+import http.client
+import json
+import socket
+import sys
+import urllib.parse
+
+BACKUP = ".aptw-"
+UNSAFE_LABELS = ("com.docker.compose.project", "com.docker.swarm.task.id",
+                 "com.docker.swarm.service.id")
+
+
+class Refused(Exception):
+    """Nothing was changed."""
+
+
+class Failed(Exception):
+    """Changed, and putting it back failed too."""
+
+
+class NotFound(Exception):
+    pass
+
+
+def message(raw):
+    try:
+        return json.loads(raw)["message"]
+    except (ValueError, KeyError, TypeError):
+        return raw[:300].decode("utf-8", "replace").strip()
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=900)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+class Api:
+    """The Docker Engine API on its local socket."""
+
+    def __init__(self, path):
+        self.path = path
+        self.prefix = ""
+        version = self.call("GET", "/version")["ApiVersion"]
+        self.version = tuple(int(x) for x in version.split("."))
+        self.prefix = "/v" + version
+
+    def call(self, method, url, body=None):
+        conn = UnixConnection(self.path)
+        try:
+            data = None if body is None else json.dumps(body).encode()
+            conn.request(method, self.prefix + url, data,
+                         {"Content-Type": "application/json"} if data is not None else {})
+            resp = conn.getresponse()
+            raw = resp.read()
+        finally:
+            conn.close()
+        if resp.status == 404:
+            raise NotFound(message(raw))
+        if resp.status >= 400:
+            raise RuntimeError(f"{method} {url.split('?')[0]}: {message(raw)}")
+        return json.loads(raw) if raw.strip() else None
+
+
+def q(value):
+    return urllib.parse.quote(value, safe="")
+
+
+def container(api, name):
+    """The container with exactly this name (the API also matches id prefixes)."""
+    try:
+        c = api.call("GET", f"/containers/{q(name)}/json")
+    except NotFound:
+        return None
+    return c if c.get("Name") == "/" + name else None
+
+
+def joins(c, other):
+    """Does container ``other`` use the network, PID or IPC namespace of ``c``?"""
+    hc = other.get("HostConfig") or {}
+    targets = {"container:" + c["Id"], "container:" + c["Name"].lstrip("/")}
+    return any(hc.get(k) in targets for k in ("NetworkMode", "PidMode", "IpcMode"))
+
+
+def refusal(api, c):
+    """Why ``c`` must not be recreated by aptwarden, "" if it may."""
+    name = c["Name"].lstrip("/")
+    labels = c["Config"].get("Labels") or {}
+    for label in UNSAFE_LABELS:
+        if label in labels:
+            return f"{name} is managed by compose or swarm ({label})"
+    hc = c["HostConfig"]
+    if hc.get("AutoRemove"):
+        return f"{name} was started with --rm"
+    if hc.get("Links"):
+        return f"{name} uses legacy links"
+    if (hc.get("NetworkMode") or "").startswith("container:"):
+        return f"{name} uses the network of another container"
+    for other in api.call("GET", "/containers/json?all=1"):
+        if other["Id"] != c["Id"]:
+            full = api.call("GET", f"/containers/{other['Id']}/json")
+            if joins(c, full):
+                return f"{full['Name'].lstrip('/')} uses a namespace of {name}"
+    return ""
+
+
+def create_body(c, old_image, version):
+    """The create request for the new container: the old one's configuration,
+    without what the old image set. Returns (body, further networks)."""
+    cfg = dict(c["Config"])
+    img = (old_image or {}).get("Config") or {}
+    image_env = set(img.get("Env") or [])
+    cfg["Env"] = [e for e in cfg.get("Env") or [] if e not in image_env]
+    entrypoint_from_image = cfg.get("Entrypoint") == img.get("Entrypoint")
+    if entrypoint_from_image:
+        cfg.pop("Entrypoint", None)
+        if cfg.get("Cmd") == img.get("Cmd"):
+            cfg.pop("Cmd", None)
+    for key in ("WorkingDir", "User", "StopSignal", "Healthcheck", "Shell", "OnBuild",
+                "ArgsEscaped"):
+        if key in cfg and cfg[key] == img.get(key):
+            cfg.pop(key)
+    image_labels = img.get("Labels") or {}
+    cfg["Labels"] = {k: v for k, v in (cfg.get("Labels") or {}).items()
+                     if image_labels.get(k) != v}
+    for key in ("ExposedPorts", "Volumes"):
+        own = {k: v for k, v in (cfg.get(key) or {}).items() if k not in (img.get(key) or {})}
+        if own:
+            cfg[key] = own
+        else:
+            cfg.pop(key, None)
+    hc = dict(c["HostConfig"])
+    mode = hc.get("NetworkMode") or "default"
+    if cfg.get("Hostname") == c["Id"][:12] or mode == "host":
+        cfg.pop("Hostname", None)
+        cfg.pop("Domainname", None)
+    cfg.pop("MacAddress", None)
+    hc.pop("ContainerIDFile", None)
+    # volumes without a name of their own (from VOLUME or -v /path) keep their data
+    given = {b.split(":")[1] for b in hc.get("Binds") or [] if ":" in b}
+    given |= {m.get("Target") for m in hc.get("Mounts") or []}
+    binds = list(hc.get("Binds") or [])
+    for m in c.get("Mounts") or []:
+        if m.get("Type") == "volume" and m.get("Destination") not in given:
+            binds.append(f"{m['Name']}:{m['Destination']}" + ("" if m.get("RW") else ":ro"))
+    if binds:
+        hc["Binds"] = binds
+    networks = {}
+    for net, ep in ((c.get("NetworkSettings") or {}).get("Networks") or {}).items():
+        settings = {}
+        if ep.get("IPAMConfig"):
+            settings["IPAMConfig"] = ep["IPAMConfig"]
+        aliases = [a for a in ep.get("Aliases") or [] if a != c["Id"][:12]]
+        if aliases:
+            settings["Aliases"] = aliases
+        for key in ("Links", "DriverOpts"):
+            if ep.get(key):
+                settings[key] = ep[key]
+        if ep.get("MacAddress") and version >= (1, 44):
+            settings["MacAddress"] = ep["MacAddress"]
+        networks[net] = settings
+    body = dict(cfg)
+    body["HostConfig"] = hc
+    if mode in ("host", "none"):
+        return body, {}
+    first = "bridge" if mode == "default" else mode
+    if first in networks:
+        body["NetworkingConfig"] = {"EndpointsConfig": {first: networks.pop(first)}}
+    return body, networks
+
+
+def drop_backups(api, name, current):
+    """Remove containers kept by earlier updates, while the current one runs."""
+    for other in api.call("GET", "/containers/json?all=1"):
+        names = [n.lstrip("/") for n in other.get("Names") or []]
+        if not any(n.startswith(name + BACKUP) for n in names):
+            continue
+        state = current["State"]
+        health = (state.get("Health") or {}).get("Status")
+        if not state.get("Running") or health not in (None, "healthy"):
+            raise Refused(f"{names[0]} from an earlier update is still there and {name} "
+                          "is not running healthy: check them and remove the one not needed")
+        if other.get("State") == "running":
+            raise Refused(f"{names[0]} from an earlier update is running")
+        api.call("DELETE", f"/containers/{other['Id']}")
+
+
+def restore(api, name, backup, policy):
+    """Put the kept container back as ``name``, with its restart policy, and start it
+    (aptwarden only recreates running containers)."""
+    b = container(api, backup)
+    if b is None:
+        raise Failed(f"{backup} is gone, {name} cannot be put back")
+    current = container(api, name)
+    if current is not None:
+        api.call("POST", f"/containers/{current['Id']}/stop?t=30")
+        api.call("DELETE", f"/containers/{current['Id']}?force=1")
+    api.call("POST", f"/containers/{b['Id']}/rename?name={q(name)}")
+    if policy:
+        api.call("POST", f"/containers/{b['Id']}/update", {"RestartPolicy": policy})
+    api.call("POST", f"/containers/{b['Id']}/start")
+
+
+def prepare(api, name, token):
+    """Everything before the first change: the checks and the new container's
+    configuration."""
+    c = container(api, name)
+    if c is None:
+        raise Refused(f"no container named {name}")
+    if not c["State"].get("Running"):
+        raise Refused(f"{name} is not running")
+    problem = refusal(api, c)
+    if problem:
+        raise Refused(problem)
+    ref = c["Config"]["Image"]
+    try:
+        new = api.call("GET", f"/images/{q(ref)}/json")
+    except NotFound:
+        raise Refused(f"image {ref} is not there, pull it first") from None
+    if new["Id"] == c["Image"]:
+        raise Refused(f"{name} already runs the current image of {ref}")
+    try:
+        old_image = api.call("GET", f"/images/{c['Image']}/json")
+    except NotFound:
+        raise Refused(f"the image {name} runs is gone, its defaults are unknown") from None
+    backup = name + BACKUP + token
+    if container(api, backup) is not None:
+        raise Refused(f"{backup} exists already")
+    drop_backups(api, name, c)
+    return c, backup, create_body(c, old_image, api.version)
+
+
+def up(api, name, token):
+    try:
+        c, backup, (body, networks) = prepare(api, name, token)
+    except (RuntimeError, NotFound, OSError) as e:
+        raise Refused(str(e)) from None
+    policy = c["HostConfig"].get("RestartPolicy") or {"Name": "no"}
+    timeout = c["Config"].get("StopTimeout") or 10
+    renamed = False
+    try:
+        api.call("POST", f"/containers/{c['Id']}/stop?t={int(timeout)}")
+        api.call("POST", f"/containers/{c['Id']}/rename?name={q(backup)}")
+        renamed = True
+        # a stopped container with restart policy always comes back after a
+        # restart of the daemon: the kept one must not
+        api.call("POST", f"/containers/{c['Id']}/update",
+                 {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}})
+        created = api.call("POST", f"/containers/create?name={q(name)}", body)
+        for net, settings in networks.items():
+            api.call("POST", f"/networks/{q(net)}/connect",
+                     {"Container": created["Id"], "EndpointConfig": settings})
+        api.call("POST", f"/containers/{created['Id']}/start")
+    except (RuntimeError, NotFound, OSError) as e:
+        try:
+            if renamed:
+                restore(api, name, backup, policy)
+            else:
+                api.call("POST", f"/containers/{c['Id']}/start")
+        except (RuntimeError, NotFound, OSError, Failed) as e2:
+            raise Failed(f"{e}; putting {name} back failed: {e2}") from None
+        raise Refused(f"{e}; {name} was put back") from None
+    print(f"APTWARDEN-RECREATED: {name} {backup}")
+
+
+def revert(api, name, token):
+    backup = name + BACKUP + token
+    if container(api, backup) is None:
+        raise Refused(f"{backup} is gone: nothing to put back")
+    current = container(api, name)
+    policy = (current or {}).get("HostConfig", {}).get("RestartPolicy")
+    restore(api, name, backup, policy)
+    print(f"APTWARDEN-REVERTED: {name} {backup}")
+    if not policy:
+        print(f"restart policy of {name} unknown, left at 'no'", file=sys.stderr)
+
+
+def main(argv):
+    path, command, name, token = argv
+    try:
+        api = Api(path)
+    except (RuntimeError, NotFound, OSError) as e:
+        print(f"aptwarden-helper: docker API on {path}: {e}", file=sys.stderr)
+        return 2
+    try:
+        (up if command == "up" else revert)(api, name, token)
+    except Refused as e:
+        print(f"aptwarden-helper: {e}", file=sys.stderr)
+        return 2
+    except (Failed, RuntimeError, NotFound, OSError) as e:
+        print(f"aptwarden-helper: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+PYTHON
+}
+
 docker_list() {
     # Read only. Prints selected fields of every container and of the images
     # they run, one JSON object per line. Never the whole inspect output: the
@@ -328,7 +669,8 @@ docker_list() {
     done
     # shellcheck disable=SC2086
     set -- $ids
-    echo "APTWARDEN-DOCKER: 1 containers=$#"
+    # now: the host's clock, for how long the containers run
+    echo "APTWARDEN-DOCKER: 1 containers=$# now=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     [ "$#" -gt 0 ] || exit 0
     # A container removed since the listing makes inspect fail for it alone;
     # the others are still printed.
@@ -442,19 +784,27 @@ EOF
         sub=$1
         shift
         command -v docker >/dev/null 2>&1 || { echo "docker not installed" >&2; exit 3; }
-        case "$sub" in
-            list)
-                [ "$#" -eq 0 ] || die "usage: docker list"
+        case "$sub:${1:-}:$#" in
+            list::0)
                 docker_list
                 ;;
-            targets)
-                [ "$#" -eq 0 ] || die "usage: docker targets"
+            targets::0)
                 docker_targets
                 ;;
-            pull|up)
-                if [ "$#" -lt 3 ] || [ "$1" != compose ]; then
-                    die "usage: docker $sub compose PROJECT SERVICE..."
-                fi
+            pull:container:2)
+                name=$2
+                find_target container "$name"
+                container_image "$name"
+                docker pull --quiet -- "$ref" >/dev/null
+                ;;
+            up:container:3|revert:container:3)
+                name=$2
+                find_target container "$name"
+                valid_token "$3" || die "invalid token: $3"
+                recreate "$sub" "$name" "$3"
+                ;;
+            pull:compose:*|up:compose:*)
+                [ "$#" -ge 3 ] || die "usage: docker $sub compose PROJECT SERVICE..."
                 name=$2
                 shift 2
                 find_target compose "$name"
@@ -467,17 +817,17 @@ EOF
                     docker_compose up --detach --no-build --pull never --no-deps "$@"
                 fi
                 ;;
-            revert)
-                if [ "$#" -lt 3 ] || [ "$1" != compose ]; then
-                    die "usage: docker revert compose PROJECT SERVICE=IMAGE-ID..."
-                fi
+            revert:compose:*)
+                [ "$#" -ge 3 ] || die "usage: docker revert compose PROJECT SERVICE=IMAGE-ID..."
                 name=$2
                 shift 2
                 find_target compose "$name"
                 compose_ready
                 revert_compose "$@"
                 ;;
-            *) die "usage: docker list|targets|pull|up|revert ..." ;;
+            *)
+                die "usage: docker list|targets|pull|up|revert compose PROJECT ...|container NAME ..."
+                ;;
         esac
         ;;
     *)

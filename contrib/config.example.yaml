@@ -103,7 +103,7 @@ docker:                            # Docker containers (hosts with docker.enable
   enabled: false                   # default for hosts; usually set per host
   check_updates: true              # ask the registries for a newer image per tag
   update: false                    # patch runs recreate containers with newer images
-                                   # (projects listed in /etc/aptwarden/docker-targets)
+                                   # (as listed in /etc/aptwarden/docker-targets)
   check_interval: 6h               # how long a registry's answer is reused
   registries: [docker.io, ghcr.io, quay.io, lscr.io, gcr.io, mcr.microsoft.com,
                public.ecr.aws, registry.gitlab.com]  # HTTPS, anonymous; others unchecked
