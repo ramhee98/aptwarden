@@ -5,6 +5,21 @@ commits.
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Copy `aptwarden-status-publish.service` again** (see "The systemd units are not
+  part of the package" in the README) and run `systemctl daemon-reload`. No helper or
+  configuration change is needed.
+
+### Fixes
+
+- **The published page no longer stays behind.** While the publish service copies the
+  page to the web server, the path unit does not watch it: a run that rewrote the page
+  during the copy (e.g. a patch run and the 06:00 report finishing within seconds) was
+  never published, and the web server kept the older page until the next run. The
+  service now compares `index.html` before and after each copy and copies again if it
+  changed, up to five times; then it fails.
+
 ### Status page
 
 - **A pending reboot shows in the hosts table.** "⚠ reboot required" was only in the

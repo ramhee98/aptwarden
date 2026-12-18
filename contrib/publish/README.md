@@ -63,7 +63,8 @@ systemctl start aptwarden-status-publish.service     # first copy, check for err
 systemctl enable --now aptwarden-status-publish.path
 ```
 
-From now on every report or patch run updates the page within seconds.
+From now on every report or patch run updates the page within seconds. A run that
+rewrites the page while it is being copied gets copied right after.
 
 ## Check the restrictions
 

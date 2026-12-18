@@ -16,9 +16,18 @@ EnvironmentFile=/etc/aptwarden/publish.env
 # The destination directory is fixed on the web server by rrsync. Target the
 # directory ("host:"), not "host:index.html": replacing an existing file by name
 # fails behind rrsync with rsync 3.5 ("could not make way for new regular file").
-ExecStart=/usr/bin/rsync --chmod=F0644 --timeout=60 \
-    -e "ssh -i /etc/aptwarden/ssh/publish_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=/var/lib/aptwarden/known_hosts -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
-    /var/lib/aptwarden/www/status.json /var/lib/aptwarden/www/index.html ${PUBLISH_TARGET}:
+# The path unit does not watch the page while this service runs, so a run that
+# rewrites it meanwhile would never be published: copy again until index.html (written
+# last, after status.json) is the same before and after a copy.
+ExecStart=/bin/sh -c 'cd /var/lib/aptwarden/www || exit 1; \
+    for copy in 1 2 3 4 5; do \
+        before=$$(cksum < index.html); \
+        /usr/bin/rsync --chmod=F0644 --timeout=60 \
+            -e "ssh -i /etc/aptwarden/ssh/publish_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o UserKnownHostsFile=/var/lib/aptwarden/known_hosts -o StrictHostKeyChecking=yes -o ConnectTimeout=15" \
+            status.json index.html "$${PUBLISH_TARGET}:" || exit 1; \
+        [ "$$(cksum < index.html)" = "$$before" ] && exit 0; \
+    done; \
+    echo "the page kept changing while it was copied, it may be out of date" >&2; exit 1'
 
 NoNewPrivileges=yes
 ProtectSystem=strict
