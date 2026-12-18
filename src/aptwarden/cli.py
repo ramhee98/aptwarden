@@ -219,7 +219,9 @@ def _helper_note(t, h: config.HostConfig) -> str:
         if problem := explain_helper_failure(r, h.ssh.helper, feature):
             return "helper NOT ready: " + problem.rsplit("; see README", 1)[0]
     version = helper_version(r.stdout)
-    missing = missing_helper_features(version)
+    # the Docker inventory explains its own helper problems, and only where it is on
+    missing = {f: n for f, n in missing_helper_features(version).items()
+               if f != "docker" or h.docker["enabled"]}
     return f"helper {version} ok" + (
         " (" + ", ".join(f"{f} needs {n}" for f, n in missing.items()) + ")"
         if missing else "")
@@ -362,6 +364,9 @@ def cmd_hosts_check(args, cfg: config.Config) -> int:
                 notes.append(key.replace("_", " "))
         if r.facts.get("unattended_upgrade_periodic", "0") not in ("", "0"):
             notes.append("unattended-upgrades active")
+        if r.docker is not None:
+            notes.append(f"docker NOT ready: {r.docker.error}" if r.docker.error
+                         else f"docker: {len(r.docker.containers)} containers")
         suites = r.apt_suites()
         if unreadable := r.facts.get("apt_sources_unreadable"):
             notes.append(f"apt sources NOT readable without root: {unreadable} (chmod 644)")

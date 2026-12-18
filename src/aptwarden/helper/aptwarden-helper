@@ -11,10 +11,11 @@
 # versions, so it can keep versions from being installed but never force one. install
 # first simulates the transaction itself and refuses it if apt would install
 # anything that was not named with exactly that version, or remove anything.
+# docker list only reads: selected fields of the containers and their images.
 set -eu
 set -f  # no globbing of arguments
 
-HELPER_VERSION=4
+HELPER_VERSION=5
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # Test hook for aptwarden's own test suite. Never honoured as root, so it has
@@ -42,6 +43,13 @@ die() {
 APT_OPTS="-q -y --only-upgrade --no-remove --no-install-recommends
     -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
     -o DPkg::Lock::Timeout=300"
+
+# docker list: one JSON object per container (C) and per image (I) it runs.
+# Only these fields: never Config.Env, which often holds passwords. docker runs
+# the templates on the inspect JSON as maps, where a missing key (State.Health
+# without a healthcheck) is an error: optional keys go through index and with.
+DOCKER_CONTAINER_FORMAT='{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Image}},"image_id":{{json .Image}},"state":{{json .State.Status}},"health":{{with index .State "Health"}}{{json .Status}}{{else}}null{{end}},"restart":{{json .HostConfig.RestartPolicy.Name}},"project":{{with .Config.Labels}}{{json (index . "com.docker.compose.project")}}{{else}}null{{end}},"service":{{with .Config.Labels}}{{json (index . "com.docker.compose.service")}}{{else}}null{{end}}}'
+DOCKER_IMAGE_FORMAT='{"id":{{json .Id}},"repo_tags":{{json .RepoTags}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"arch":{{json .Architecture}}}'
 
 check_packages() {
     [ "$#" -gt 0 ] || die "no packages given"
@@ -199,7 +207,47 @@ EOF
         [ "$#" -eq 0 ] || die "reboot takes no arguments"
         exec systemctl reboot
         ;;
+    docker)
+        # Read only. Prints selected fields of every container and of the images
+        # they run, one JSON object per line. Never the whole inspect output: the
+        # environment of a container often holds passwords.
+        if [ "$#" -ne 1 ] || [ "$1" != list ]; then
+            die "usage: docker list"
+        fi
+        command -v docker >/dev/null 2>&1 || { echo "docker not installed" >&2; exit 3; }
+        ids=$(docker container ls --all --quiet --no-trunc) || {
+            echo "aptwarden-helper: docker container ls failed" >&2
+            exit 1
+        }
+        for id in $ids; do
+            case "$id" in
+                *[!0-9a-f]*|"") die "unexpected container id from docker: $id" ;;
+            esac
+        done
+        # shellcheck disable=SC2086
+        set -- $ids
+        echo "APTWARDEN-DOCKER: 1 containers=$#"
+        [ "$#" -gt 0 ] || exit 0
+        # A container removed since the listing makes inspect fail for it alone;
+        # the others are still printed.
+        # shellcheck disable=SC2086 # ids are checked hex strings
+        docker container inspect --format "C $DOCKER_CONTAINER_FORMAT" $ids || :
+        # shellcheck disable=SC2086
+        images=$(docker container inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u) || :
+        for image in $images; do
+            case "$image" in
+                sha256:*) ;;
+                *) die "unexpected image id from docker: $image" ;;
+            esac
+            case "${image#sha256:}" in
+                *[!0-9a-f]*|"") die "unexpected image id from docker: $image" ;;
+            esac
+        done
+        [ -n "$images" ] || exit 0
+        # shellcheck disable=SC2086
+        docker image inspect --format "I $DOCKER_IMAGE_FORMAT" $images || :
+        ;;
     *)
-        die "unknown command: ${cmd:-<none>} (version|update|simulate|install|needrestart|pin|reboot)"
+        die "unknown command: ${cmd:-<none>} (version|update|simulate|install|needrestart|pin|reboot|docker)"
         ;;
 esac

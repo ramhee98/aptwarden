@@ -741,8 +741,9 @@ def test_helper_version_and_missing_features():
     for bad in ("aptwarden-helper", "aptwarden-helper 3a", "aptwarden-helper ³", "helper 3",
                 "aptwarden-helper -1", ""):
         assert helper_version(bad) is None, bad
-    assert missing_helper_features(3) == {"pin": 4}
-    assert missing_helper_features(2) == {"patch": 3, "pin": 4}
+    assert missing_helper_features(4) == {"docker": 5}
+    assert missing_helper_features(3) == {"pin": 4, "docker": 5}
+    assert missing_helper_features(2) == {"patch": 3, "pin": 4, "docker": 5}
     assert missing_helper_features(HELPER_VERSION) == {}
     # the newest helper supports everything
     assert max(HELPER_FEATURES.values()) <= HELPER_VERSION

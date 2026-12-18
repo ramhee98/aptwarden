@@ -99,6 +99,13 @@ snapshots:
   keep: 7d                         # aptwarden's own snapshots are deleted after this
   vmstate: false                   # QEMU only: include RAM state
 
+docker:                            # Docker containers (hosts with docker.enabled, helper 5)
+  enabled: false                   # default for hosts; usually set per host
+  check_updates: true              # ask the registries for a newer image per tag
+  check_interval: 6h               # how long a registry's answer is reused
+  registries: [docker.io, ghcr.io, quay.io, lscr.io, gcr.io, mcr.microsoft.com,
+               public.ecr.aws, registry.gitlab.com]  # HTTPS, anonymous; others unchecked
+
 policy:                            # defaults for every host, overridable per host
   modes: [report]                  # report | dry-run | patch
   patch_scope: security            # security: only vulnerability fixes; release: every
@@ -221,12 +228,14 @@ hosts:
       - systemd: pmgproxy.service
       - tcp: 192.0.2.12:25
 
-  # mailcow on Docker: aptwarden reports the host's Debian packages, not the
-  # container images (update those with mailcow's update.sh). An upgrade of
-  # docker-ce or containerd restarts every container, so keep this host on report.
+  # mailcow on Docker: aptwarden reports the host's Debian packages and lists
+  # the containers with a newer image for their tag (needs helper 5; update them
+  # with mailcow's update.sh). An upgrade of docker-ce or containerd restarts
+  # every container, so keep this host on report.
   - name: mailcow01
     address: 192.0.2.13
     ssh: {port: 2222}            # per-host SSH overrides
+    docker: {enabled: true}
     policy:
       modes: [report]
 

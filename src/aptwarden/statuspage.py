@@ -640,6 +640,25 @@ def _reboot_badge(rec: HostRecord) -> str:
     return f' <span class="badge warn" title="{_e(title)}">reboot</span>'
 
 
+def image_updates(rec: HostRecord) -> list[str] | None:
+    """The containers with a newer image for their tag, or None when the host's
+    containers are not inventoried (docker.enabled off, or the inventory failed)."""
+    inv = rec.summary.get("docker")
+    if not isinstance(inv, dict) or inv.get("error"):
+        return None
+    return [c.get("name", "?") for c in inv.get("containers", [])
+            if isinstance(c, dict) and c.get("update") == "available"]
+
+
+def _image_badge(rec: HostRecord) -> str:
+    names = image_updates(rec)
+    if not names:
+        return ""
+    label = "1 image update" if len(names) == 1 else f"{len(names)} image updates"
+    title = "newer image for " + ", ".join(names[:20]) + (" …" if len(names) > 20 else "")
+    return f' <span class="badge warn" title="{_e(title)}">{label}</span>'
+
+
 def _counts(rec: HostRecord) -> dict[str, int]:
     fixable = [f for f in rec.findings if f.status == FindingStatus.FIXABLE]
     sev = Counter(f.severity for f in fixable)
@@ -720,10 +739,12 @@ def status_json(st: Status) -> dict:
                       "last_patch": patch.get("status"),
                       "last_patch_at": _utc(patch.get("started_at")),
                       **_counts(rec), "needs_attention": attention[rec.host],
-                      "reboot_required": reboot_required(rec) is not None})
+                      "reboot_required": reboot_required(rec) is not None,
+                      "image_updates": None if (u := image_updates(rec)) is None else len(u)})
     hosts += [{"name": name, "scan_ok": None, "scanned_at": None, "last_patch": None,
                "last_patch_at": None, "fixable": 0, "critical": 0, "high": 0, "kev": 0,
-               "needs_attention": 0, "reboot_required": None} for name in st.missing]
+               "needs_attention": 0, "reboot_required": None, "image_updates": None}
+              for name in st.missing]
     total = Counter()
     for h in hosts[:len(st.records)]:
         total.update({k: h[k] for k in ("fixable", "critical", "high", "kev")})
@@ -732,6 +753,7 @@ def status_json(st: Status) -> dict:
             "fixable": total["fixable"], "critical": total["critical"], "high": total["high"],
             "kev": total["kev"], "needs_attention": attention.total(),
             "reboot_required": sum(1 for h in hosts if h["reboot_required"]),
+            "image_updates": sum(h["image_updates"] or 0 for h in hosts),
             "not_scanned": len(st.missing), "aptwarden": __version__, "hosts_detail": hosts}
 
 
@@ -749,7 +771,8 @@ def render(cfg: Config, state: State, now: datetime | None = None,
         patch = st.last_patch[rec.host]
         total.update(hosts=1, errors=1 if error else 0, **c)
         status = ('<span class="badge bad">scan failed</span>' if error
-                  else '<span class="badge good">ok</span>') + _reboot_badge(rec)
+                  else '<span class="badge good">ok</span>') + _reboot_badge(rec) \
+            + _image_badge(rec)
         failing = bool(error) or patch.get("status") in ATTENTION_PATCH
         risk = (not failing, -c["kev"], -c["critical"], -c["high"], rec.host)
         rows.append((risk, f'<tr><td>{_host_link(rec.host)}</td>'

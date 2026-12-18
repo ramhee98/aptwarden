@@ -54,6 +54,14 @@ DEFAULTS: dict = {
     "health": {"grace": "10s", "retries": 6, "interval": "5s", "connect_to": None,
                "redirects": "same-host", "allowed_networks": []},
     "snapshots": {"keep": "7d", "vmstate": False},
+    # Docker containers on the hosts (helper 5): per host docker.enabled.
+    "docker": {
+        "enabled": False,
+        "check_updates": True,
+        "check_interval": "6h",
+        "registries": ["docker.io", "ghcr.io", "quay.io", "lscr.io", "gcr.io",
+                       "mcr.microsoft.com", "public.ecr.aws", "registry.gitlab.com"],
+    },
     "status_page": {"enabled": True, "path": None, "mode": "0640"},
     "sources": {
         "debian_tracker": {
@@ -219,6 +227,8 @@ class HostConfig:
     healthchecks: list[dict] = field(default_factory=list)
     snapshot: dict = field(default_factory=lambda: {"provider": "none"})
     depends_on: list[str] = field(default_factory=list)
+    # enabled, check_updates: merged with the global docker section
+    docker: dict = field(default_factory=lambda: {"enabled": False, "check_updates": True})
 
 
 @dataclass
@@ -275,6 +285,10 @@ class Config:
     def snapshots(self) -> dict:
         return self.raw["snapshots"]
 
+    @property
+    def docker(self) -> dict:
+        return self.raw["docker"]
+
     def select_hosts(self, names: list[str] | None) -> list[HostConfig]:
         if not names:
             return list(self.hosts)
@@ -324,7 +338,7 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
     merged["status_page"]["path"] = _resolve(merged["status_page"]["path"], base)
     # Validate every duration early so typos fail at load time, not mid-run.
     for section in (merged["sources"], merged["enrich"], merged["notify"], merged["health"],
-                    merged["snapshots"]):
+                    merged["snapshots"], merged["docker"]):
         _check_durations(section)
     email = merged["notify"]["email"]
     if email.get("username") and email.get("security") == "none":
@@ -380,6 +394,8 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
                 healthchecks=_healthchecks(h, health),
                 snapshot=snapshot,
                 depends_on=list(h.get("depends_on", [])),
+                docker={key: h.get("docker", {}).get(key, merged["docker"][key])
+                        for key in ("enabled", "check_updates")},
             )
         )
     _check_dependencies(hosts)
@@ -466,7 +482,7 @@ def _check_durations(section: dict) -> None:
         if isinstance(value, dict):
             _check_durations(value)
         elif key in ("refresh_interval", "max_age", "cache_ttl", "negative_ttl", "budget",
-                     "remind_after", "grace", "interval", "keep"):
+                     "remind_after", "grace", "interval", "keep", "check_interval"):
             parse_duration(value)
 
 

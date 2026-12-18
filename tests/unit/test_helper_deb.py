@@ -84,6 +84,7 @@ def test_installer_refuses_when_the_package_is_installed(capsys):
 # with other content, and hosts would not upgrade to it.
 PACKAGE_INPUTS = {
     4: "fba8d5fc43bf37f8b2acf71f5f7162b0ad4df3ba66ccd4d24d4b534fedab93f5",
+    5: "b8159e9c823562c0f2487efd806a3579b43639f88c849d1e175d61254ac3e6ea",
 }
 
 

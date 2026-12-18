@@ -47,11 +47,13 @@ log = logging.getLogger(__name__)
 # The version `aptwarden helper show` installs. Hosts may run an older one: each
 # feature only needs the version that introduced what it relies on (HELPER_FEATURES),
 # so raising this does not force every host to update at once. Newer is accepted.
-HELPER_VERSION = 4
+HELPER_VERSION = 5
 # feature -> minimum helper version. patch: v2 binds install to its own simulation,
-# v3 fixes the needrestart restart. pin: v4 adds the pin command.
-HELPER_FEATURES = {"patch": 3, "pin": 4}
-_FEATURE_NAMES = {"patch": "patching", "pin": "enforce_block: pin"}
+# v3 fixes the needrestart restart. pin: v4 adds the pin command. docker: v5 adds
+# docker list.
+HELPER_FEATURES = {"patch": 3, "pin": 4, "docker": 5}
+_FEATURE_NAMES = {"patch": "patching", "pin": "enforce_block: pin",
+                  "docker": "the Docker inventory"}
 # The helper's exit status when it refuses a call. It only exits so before running apt, so
 # nothing on the host changed.
 HELPER_REFUSED = 2

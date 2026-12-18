@@ -10,10 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 
-from aptwarden import inventory, pins, statuspage
+from aptwarden import docker, inventory, pins, statuspage
 from aptwarden import log as aplog
 from aptwarden.cache import Cache
 from aptwarden.config import Config, HostConfig, parse_duration
+from aptwarden.docker.registry import RegistryClient
 from aptwarden.enrich import enrich
 from aptwarden.enrich.cvss import CvssLookup
 from aptwarden.enrich.kev import Kev
@@ -107,6 +108,8 @@ def host_notes(inv: HostInventory, findings: list[Finding] | None = None) -> lis
         notes.append("reboot required" + (f" by {', '.join(pkgs)}" if pkgs else ""))
     if inv.facts.get("unattended_upgrade_periodic", "0") not in ("", "0"):
         notes.append("unattended-upgrades is active (patches bypass aptwarden's safety net)")
+    if inv.docker is not None:
+        notes += inv.docker.notes()
     return notes
 
 
@@ -163,6 +166,8 @@ class Runner:
                 inv = inventory.collect(transport)
                 if enforce_pins:
                     inv.notes += pins.enforce(transport, h, inv, definitions).notes()
+                if h.docker["enabled"]:
+                    inv.docker = docker.collect(transport, h.ssh.helper)
                 return inv
             except Exception as e:  # noqa: BLE001 - one broken host must not stop the run
                 if not isinstance(e, inventory.InventoryError):
@@ -298,7 +303,37 @@ class Runner:
                 mark_missing_sources(findings[inv.host], inv.apt_suites(),
                                      lambda src, rel=inv.codename: tracker.repositories(src, rel))
         enrich(findings, self.cvss, self.kev, {inv.host: inv.distro for inv in inventories})
+        try:
+            self.check_images(hosts, inventories)
+        except Exception:  # noqa: BLE001 - the package scan stands without it
+            log.exception("docker update check crashed")
+            run.notes.append("docker update check failed, see the log")
         return collected, findings
+
+    def check_images(self, hosts: list[HostConfig], inventories: list[HostInventory]) -> None:
+        """Ask the registries whether the containers' tags have newer images
+        (hosts with docker.check_updates; not offline)."""
+        check = {h.name for h in hosts if h.docker["check_updates"]}
+        docker_invs = [inv.docker for inv in inventories
+                       if inv.docker is not None and not inv.docker.error]
+        if not docker_invs:
+            return
+        client = RegistryClient(self.http, self.cfg.docker["registries"], self.cache,
+                                parse_duration(self.cfg.docker["check_interval"]))
+        wanted: dict[str, docker.ImageRef] = {}
+        for inv in inventories:
+            if inv.docker is None or inv.docker.error:
+                continue
+            refs = docker.classify(inv.docker, client.registries)
+            if self.offline or inv.host not in check:
+                continue
+            wanted.update(refs)
+        if not wanted:
+            return
+        results = client.digests(list(wanted.values()))
+        for inv in inventories:
+            if inv.docker is not None and not inv.docker.error and inv.host in check:
+                docker.apply_digests(inv.docker, results)
 
     def _record(self, run: RunReport, h: HostConfig, result: HostInventory | Exception,
                 findings: list[Finding] | None) -> HostRecord:

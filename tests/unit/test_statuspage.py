@@ -497,12 +497,14 @@ def test_status_json(make_config):
     assert {k: v for k, v in data.items() if k not in ("hosts_detail", "aptwarden",
                                                          "generated_at")} == {
         "last_run": "r1", "hosts": 4, "hosts_failing": 1, "fixable": 2, "critical": 1,
-        "high": 1, "kev": 1, "needs_attention": 4, "not_scanned": 1, "reboot_required": 1}
+        "high": 1, "kev": 1, "needs_attention": 4, "not_scanned": 1, "reboot_required": 1,
+        "image_updates": 0}
     by_name = {h["name"]: h for h in data["hosts_detail"]}
     assert by_name["web01"] == {
         "name": "web01", "scan_ok": True, "scanned_at": "2026-10-23T06:00:00Z",
         "last_patch": "rolled-back", "last_patch_at": "2026-10-23T02:00:00Z", "fixable": 2,
-        "critical": 1, "high": 1, "kev": 1, "needs_attention": 1, "reboot_required": True}
+        "critical": 1, "high": 1, "kev": 1, "needs_attention": 1, "reboot_required": True,
+        "image_updates": None}
     assert by_name["db01"]["scan_ok"] is False
     assert by_name["mail01"]["reboot_required"] is False
     assert by_name["new01"]["reboot_required"] is None

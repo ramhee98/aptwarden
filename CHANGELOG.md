@@ -3,6 +3,27 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Upgrade notes
+
+- **Helper 5** adds `docker list`. Only hosts with `docker.enabled` need it; all other
+  hosts keep working with helper 3 or 4.
+- **`status.json` has a new field** (`image_updates`, per host and at the top). The
+  existing fields are unchanged.
+
+### Docker
+
+- **Docker containers are inventoried.** With `docker.enabled` on a host, every scan
+  lists its containers through the helper (`docker list`, read only, never a
+  container's environment) and asks the registries whether a newer image exists for
+  each container's tag: a `HEAD` request for the manifest, anonymous token for public
+  images, cached for `docker.check_interval`. Only registries in `docker.registries`
+  are asked, over HTTPS. Containers with a newer image show in the host's notes, as an
+  `image updates` badge on the status page and as `image_updates` in `status.json`.
+  `hosts check` shows the number of containers or why the inventory failed.
+  aptwarden does not update containers yet.
+
 ## 0.12.0 (2026-12-18)
 
 ### Upgrade notes

@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from enum import IntEnum, StrEnum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from aptwarden.docker import DockerInventory
 
 
 class Severity(IntEnum):
@@ -96,6 +100,7 @@ class HostInventory:
     notes: list[str] = field(default_factory=list)  # from this scan's actions, not stored
     distro: str = "debian"  # one of DISTROS; Debian derivatives count as debian
     os_version: str = ""  # for display: "13.1" (Debian), "24.04.3 LTS" (Ubuntu)
+    docker: DockerInventory | None = None  # only for hosts with docker.enabled
 
     def source_packages(self) -> dict[tuple[str, str], list[str]]:
         """Map (source package, source version) to the installed binaries built from it."""
@@ -126,7 +131,7 @@ class HostInventory:
             "package_count": len(self.packages),
             "facts": self.facts,
             "collected_at": self.collected_at,
-        }
+        } | ({"docker": self.docker.summary()} if self.docker is not None else {})
 
 
 @dataclass

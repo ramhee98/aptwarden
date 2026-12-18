@@ -43,6 +43,7 @@ simulation, snapshot, update, healthcheck and rollback.
 | `patch` | Planner, apt simulation checks, maintenance windows, the patch pipeline |
 | `snapshot` | Snapshot providers: `proxmox` (LXC and QEMU via API token), `none` |
 | `health` | Healthchecks: systemd (on the host), HTTP and TCP (from the central host) |
+| `docker` | Docker inventory through the helper, image references, registry digest checks |
 | `helper/` | The root helper and sudoers rule for target hosts |
 
 ## Data flow
@@ -293,6 +294,47 @@ and the token on a pool that contains only the guests aptwarden may touch, so ot
 guests and the node are inaccessible. This is verified against PVE 9.2. The API
 certificate is pinned by its SHA-256 fingerprint or verified against a CA.
 
+## Docker containers
+
+Hosts with `docker.enabled` get a Docker inventory in every scan. The Docker socket
+amounts to root, so it goes through the helper (`docker list`, helper 5). The helper
+lists the containers (`docker container ls`), then prints selected fields of each
+(`docker container inspect` with a Go template that passes every value through
+`json`; docker runs it on the inspect JSON as maps, where a missing key such as
+`State.Health` is an error, so optional keys go through `index` and `with`) and of the
+images they run (`docker image inspect`): name, `Config.Image`,
+image id, state, health, restart policy, the compose project and service labels, and
+the image's tags and repository digests. Never `Config.Env` or other labels: a
+container's environment often holds passwords. A container removed between the
+listing and the inspect is left out; the header line carries the listed count, so the
+central host notes the gap.
+
+The central host validates every field (names, references, ids, states) and skips
+invalid lines with a note. A Docker failure (no Docker, an old helper, garbage) becomes
+a host note; the package scan of the host goes on.
+
+**Newer images.** A reference is normalised as Docker does (`nginx` is
+`docker.io/library/nginx:latest`). References by digest are `pinned`, images without a
+repository digest for the reference's repository (built or loaded locally) are
+`local`; neither is checked. For the rest, the central host asks the registry for the
+tag's digest: `HEAD /v2/<repository>/manifests/<tag>` with the manifest list and index
+types in `Accept`, so the answer is the multi-platform digest that `docker pull` stores
+in `RepoDigests`. Docker Hub does not count HEAD requests against its pull limit. A
+`401` names a token service (`WWW-Authenticate: Bearer realm=…`); aptwarden gets an
+anonymous pull token there. The tag's digest among the image's repository digests means
+`current`, otherwise `available`.
+
+The references come from the hosts. So that a host cannot make the central host request
+arbitrary URLs, only registries in `docker.registries` are asked, only over HTTPS, and
+token services only on a listed registry's host or a known separate one
+(`auth.docker.io` for Docker Hub, `gitlab.com` for GitLab's registry); every part of
+the URL is validated by the reference parser. Answers are cached in `cache.db` for
+`docker.check_interval`; failures are not cached.
+
+Updating containers (pull, recreate, healthcheck, rollback; Compose projects and single
+containers) is the next phase. It will need a root-owned allowlist on the host, since a
+compose file or container configuration chosen by the central host would be root.
+
 ## Custom definitions
 
 Definitions live in a separate public repository
@@ -412,3 +454,5 @@ from systemd credentials (`*_file` keys) and never stored inline. On the target 
    needrestart/reboot, automatic rollback, cleanup, maintenance windows, live
    integration tests.
 5. Static status page (done). Later: Trivy plugin for Docker images.
+6. Docker: inventory and newer images per tag (done). Next: a `docker` healthcheck,
+   updating Compose projects, then single containers, then Trivy.

@@ -27,7 +27,11 @@ Where you allow it, aptwarden also patches, behind a staged safety net:
 > - a static status page
 > - Ubuntu hosts, including Ubuntu Pro fixes (see [Ubuntu hosts](#ubuntu-hosts))
 >
-> Docker image scanning is planned. See [docs/architecture.md](docs/architecture.md).
+> - Docker containers: which run an outdated image for their tag (see
+>   [Docker containers](#docker-containers))
+>
+> Updating Docker containers and scanning images for vulnerabilities are planned. See
+> [docs/architecture.md](docs/architecture.md).
 
 ## How it works
 
@@ -119,6 +123,39 @@ Ubuntu hosts are scanned and patched like Debian hosts. The differences:
 - **Custom definitions** apply to Ubuntu only for named releases (`release: noble`), see
   [Custom definitions](#custom-definitions).
 - **Ubuntu 26.04 uses sudo-rs** as `sudo`. The helper's sudo rule works with it.
+
+### Docker containers
+
+With `docker.enabled` on a host, every report also lists the host's Docker containers
+and checks whether the registry has a newer image for each container's tag:
+
+```yaml
+docker:                          # defaults for every host
+  check_interval: 6h             # a registry's answer is reused this long
+  registries: [docker.io, ghcr.io, quay.io, lscr.io, gcr.io, mcr.microsoft.com,
+               public.ecr.aws, registry.gitlab.com]
+hosts:
+  - name: apps01
+    docker: {enabled: true}      # check_updates: false only lists the containers
+```
+
+- **Helper 5 is needed on these hosts,** since the Docker socket amounts to root. The
+  helper's `docker list` only reads, and prints selected fields only (name, image,
+  state, health, restart policy, compose project and service, the image's digests),
+  never a container's environment. Hosts without `docker.enabled` keep working with
+  older helpers.
+- **The check runs from the central host:** a `HEAD` request for the tag's manifest,
+  which Docker Hub does not count against its pull limit, with an anonymous token for
+  public images. The digest is compared with the digests of the image the container
+  runs. Only registries in `docker.registries` are asked, over HTTPS; images from
+  others are listed as not checked. Private images need credentials, which aptwarden
+  does not support yet.
+- **Results:** a host note `docker: newer image for 2 containers (web/nginx
+  (web-nginx-1): nginx:1.27, …)`, an `image updates` badge on the status page and
+  `image_updates` in `status.json`. Images referenced by digest count as pinned, images
+  built or loaded on the host (no registry digest) as local; neither is checked.
+- **aptwarden does not update containers yet.** Pull and recreate them yourself
+  (`docker compose pull && docker compose up -d`).
 
 ## Requirements
 
@@ -1164,11 +1201,13 @@ vulnerability texts or addresses.
 ```json
 {"generated_at": "2026-11-02T06:00:12Z", "last_run": "20261102T060001Z-3f9a",
  "hosts": 7, "hosts_failing": 0, "fixable": 12, "critical": 0, "high": 3, "kev": 0,
- "needs_attention": 0, "not_scanned": 0, "reboot_required": 1, "aptwarden": "0.12.0",
+ "needs_attention": 0, "not_scanned": 0, "reboot_required": 1, "image_updates": 2,
+ "aptwarden": "0.12.0",
  "hosts_detail": [{"name": "web01", "scan_ok": true, "scanned_at": "2026-11-02T06:00:05Z",
                    "last_patch": "patched", "last_patch_at": "2026-10-30T02:00:41Z",
                    "fixable": 2, "critical": 0, "high": 1, "kev": 0,
-                   "needs_attention": 0, "reboot_required": true}]}
+                   "needs_attention": 0, "reboot_required": true,
+                   "image_updates": 2}]}
 ```
 
 - Times are UTC in ISO 8601.
@@ -1182,6 +1221,9 @@ vulnerability texts or addresses.
   reboot, `null` before the first scan; at the top it counts these hosts. It is not a
   problem in **Needs attention**: with `reboot: never` a pending reboot after a kernel or
   libc update is normal until someone reboots the host.
+- `image_updates` counts the host's containers with a newer image for their tag (see
+  [Docker containers](#docker-containers)); `null` for hosts without `docker.enabled`
+  or whose Docker inventory failed. At the top it is the sum.
 
 The publish unit pushes it together with the page.
 
@@ -1281,7 +1323,9 @@ web01  192.0.2.10  Debian 13.1 (trixie)  249 packages  scanned 2026-10-22T13:18:
   are both reported as `no-fix` (only Canonical's much larger VEX data tells them
   apart).
 - **No CVSS v4 calculation yet:** v4-only CVEs need NVD for a score.
-- **Docker images are not scanned yet** (planned as a Trivy plugin).
+- **Docker:** aptwarden reports containers with a newer image for their tag, but does
+  not update them yet, does not scan images for vulnerabilities (planned as a Trivy
+  plugin) and cannot ask private registries.
 - **PVE nodes are report-only by design:** Proxmox requires `apt full-upgrade`, and
   a node cannot snapshot itself.
 - **`enforce_block: pin` pins only what apt already lists:** a blocked version
