@@ -918,6 +918,23 @@ and its patch history are marked with the override; the timer never uses these o
 (auto-patch: critical, high + KEV): 19 medium, 5 low, 1 unknown` means the fixable
 findings are below the policy's threshold.
 
+### Docker healthchecks
+
+A `docker` check passes when the containers it names run and, if they have a Docker
+healthcheck, are `healthy` (`starting` counts as not yet, so the retries wait for it):
+
+```yaml
+healthchecks:
+  - docker: web/nginx        # compose project/service
+  - docker: web/*            # every service of the compose project
+  - docker: vaultwarden      # a container by name
+```
+
+It reads the containers through the helper (`docker list`), so it needs helper 5 on the
+host, but not `docker.enabled`. Use it on Docker hosts even without Docker updates: an
+upgrade of `docker.io`, `docker-ce` or `containerd` restarts the containers, and a
+container that does not come back then triggers the rollback like any failed check.
+
 ### Healthchecks from the central host or on the host
 
 `http` and `tcp` checks run from the central host by default, so they see the service

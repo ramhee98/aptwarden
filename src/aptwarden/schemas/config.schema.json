@@ -794,6 +794,24 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "docker"
+          ],
+          "properties": {
+            "docker": {
+              "description": "A container name, or a compose service as project/service (project/* for every service): running, and healthy if it has a healthcheck. Needs helper 5",
+              "type": "string",
+              "pattern": "^([a-z0-9][a-z0-9_-]*/(\\*|[A-Za-z0-9][A-Za-z0-9_.-]*)|[A-Za-z0-9][A-Za-z0-9_.-]*)$"
+            },
+            "timeout": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "http"
           ],
           "properties": {

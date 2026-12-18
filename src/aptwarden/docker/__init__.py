@@ -341,6 +341,24 @@ def collect(t: Transport, helper: str) -> DockerInventory:
     return inv
 
 
+_SELECTOR = re.compile(r"(?P<project>[a-z0-9][a-z0-9_-]*)"
+                       r"/(?P<service>\*|[A-Za-z0-9][A-Za-z0-9_.-]*)")
+
+
+def select(inv: DockerInventory, selector: str) -> list[Container]:
+    """The containers a selector names: ``name`` (a container), ``project/service``
+    or ``project/*`` (compose)."""
+    if m := _SELECTOR.fullmatch(selector):
+        return [c for c in inv.containers if c.project == m["project"]
+                and (m["service"] == "*" or c.service == m["service"])]
+    return [c for c in inv.containers if c.name == selector]
+
+
+def healthy(c: Container) -> bool:
+    """Running, and healthy if the container has a healthcheck."""
+    return c.state == "running" and c.health in (None, "healthy", "none")
+
+
 def classify(inv: DockerInventory, allowed_registries: set[str]) -> dict[str, ImageRef]:
     """Settle what needs no registry and mark the rest for a check. Returns the
     references to ask the registry for, by their text."""

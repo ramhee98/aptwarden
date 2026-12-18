@@ -382,6 +382,10 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
             raise ConfigError(f"host {h['name']}: policy.patch_scope release needs a snapshot "
                               f"provider (allow_without_snapshot does not apply to it)")
         health = deep_merge(merged["health"], h.get("health", {}))
+        checks = _healthchecks(h, health)
+        for check in checks:
+            if "docker" in check:  # read through the helper
+                check["helper"] = ssh["helper"]
         hosts.append(
             HostConfig(
                 name=h["name"],
@@ -391,7 +395,7 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
                 tags=h.get("tags", []),
                 policy=policy,
                 health=health,
-                healthchecks=_healthchecks(h, health),
+                healthchecks=checks,
                 snapshot=snapshot,
                 depends_on=list(h.get("depends_on", [])),
                 docker={key: h.get("docker", {}).get(key, merged["docker"][key])

@@ -1,4 +1,9 @@
-"""Healthchecks: systemd units (on the host via SSH), HTTP and TCP.
+"""Healthchecks: systemd units and Docker containers (on the host via SSH), HTTP and TCP.
+
+A ``docker`` check names a container (``web``) or a compose service
+(``web/nginx``, ``web/*`` for every service of the project). It passes when every
+container it names runs and, if it has a healthcheck, is healthy. It reads the
+containers through the helper's ``docker list`` (helper 5).
 
 HTTP and TCP checks run from the central host, i.e. the way clients see the
 service. With ``on_host: true`` they run on the target instead, as the
@@ -78,7 +83,7 @@ def _url_port(parts: urllib.parse.SplitResult) -> int:
 
 
 def describe(check: dict) -> str:
-    for kind in ("systemd", "http", "tcp"):
+    for kind in ("systemd", "docker", "http", "tcp"):
         if kind in check:
             where = []
             if check.get("on_host"):
@@ -97,6 +102,8 @@ def run_check(check: dict, transport: Transport) -> CheckResult:
             r = transport.run(["systemctl", "is-active", check["systemd"]], timeout=timeout)
             state = r.stdout.strip() or r.stderr.strip()
             return CheckResult(name, r.returncode == 0, "" if r.returncode == 0 else state)
+        if "docker" in check:
+            return _docker(name, check, transport)
         if "http" in check:
             if check.get("on_host"):
                 return _http_on_host(name, check, timeout, transport)
@@ -368,6 +375,20 @@ def _http_on_host(name: str, check: dict, timeout: float, transport: Transport) 
             break
         current = {**current, "http": location}
     return CheckResult(name, False, f"more than {MAX_REDIRECTS} redirects")
+
+
+def _docker(name: str, check: dict, transport: Transport) -> CheckResult:
+    from aptwarden import docker
+
+    inv = docker.collect(transport, check["helper"])
+    if inv.error:
+        return CheckResult(name, False, inv.error)
+    found = docker.select(inv, check["docker"])
+    if not found:
+        return CheckResult(name, False, "no such container")
+    bad = [f"{c.name} {c.state}" + (f", {c.health}" if c.health else "")
+           for c in found if not docker.healthy(c)]
+    return CheckResult(name, not bad, "; ".join(bad))
 
 
 def run_all(checks: list[dict], transport: Transport) -> list[CheckResult]:

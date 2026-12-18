@@ -23,6 +23,10 @@ commits.
   `image updates` badge on the status page and as `image_updates` in `status.json`.
   `hosts check` shows the number of containers or why the inventory failed.
   aptwarden does not update containers yet.
+- **Docker healthchecks.** `- docker: web/nginx` (a compose service), `web/*` (every
+  service of a project) or a container name: every container it names must run and, if
+  it has a healthcheck, be healthy. Useful on every Docker host, since an upgrade of
+  Docker or containerd restarts the containers. Needs helper 5.
 
 ## 0.12.0 (2026-12-18)
 

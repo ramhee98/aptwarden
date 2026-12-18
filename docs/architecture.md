@@ -42,7 +42,7 @@ simulation, snapshot, update, healthcheck and rollback.
 | `definitions` | Custom definitions: schema, validation, signed-tag Git sync |
 | `patch` | Planner, apt simulation checks, maintenance windows, the patch pipeline |
 | `snapshot` | Snapshot providers: `proxmox` (LXC and QEMU via API token), `none` |
-| `health` | Healthchecks: systemd (on the host), HTTP and TCP (from the central host) |
+| `health` | Healthchecks: systemd and Docker (on the host), HTTP and TCP (from the central host) |
 | `docker` | Docker inventory through the helper, image references, registry digest checks |
 | `helper/` | The root helper and sudoers rule for target hosts |
 
@@ -454,5 +454,5 @@ from systemd credentials (`*_file` keys) and never stored inline. On the target 
    needrestart/reboot, automatic rollback, cleanup, maintenance windows, live
    integration tests.
 5. Static status page (done). Later: Trivy plugin for Docker images.
-6. Docker: inventory and newer images per tag (done). Next: a `docker` healthcheck,
+6. Docker: inventory and newer images per tag, `docker` healthcheck (done). Next:
    updating Compose projects, then single containers, then Trivy.

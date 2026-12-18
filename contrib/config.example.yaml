@@ -238,6 +238,8 @@ hosts:
     docker: {enabled: true}
     policy:
       modes: [report]
+    healthchecks:
+      - docker: mailcowdockerized/*   # every mailcow container runs (and is healthy)
 
   # The Proxmox VE node itself: report only. Proxmox needs `apt full-upgrade`
   # and the node cannot snapshot itself, so never patch it with aptwarden.

@@ -465,3 +465,69 @@ def test_report_with_docker_offline_asks_no_registry(make_config):
     runner.check_images(cfg.hosts, [host_inv])
     assert {c.update for c in inv.containers} <= {docker.UNCHECKED, docker.PINNED, docker.LOCAL}
     runner.close()
+
+
+# --- the docker healthcheck ------------------------------------------------------------
+
+def test_select():
+    inv = parse_list(LISTING + "C " + json.dumps(
+        container("web-db-1", "postgres:16", IMG_DB, project="web", service="db")) + "\n")
+    assert [c.name for c in docker.select(inv, "app")] == ["app"]
+    assert [c.name for c in docker.select(inv, "web/nginx")] == ["web-nginx-1"]
+    assert sorted(c.name for c in docker.select(inv, "web/*")) == ["web-db-1", "web-nginx-1"]
+    assert docker.select(inv, "web/missing") == [] and docker.select(inv, "nope") == []
+
+
+def health_config(make_config, check):
+    cfg = make_config(hosts=[{"name": "h", "healthchecks": [check]}])
+    return cfg.hosts[0].healthchecks[0]
+
+
+@pytest.mark.parametrize("selector, ok, detail", [
+    ("web/nginx", True, ""),
+    ("web/*", True, ""),
+    ("app", True, ""),
+    ("tool", False, "tool exited"),
+    ("web/missing", False, "no such container"),
+])
+def test_docker_healthcheck(make_config, selector, ok, detail):
+    from aptwarden import health
+
+    check = health_config(make_config, {"docker": selector})
+    assert check["helper"] == HELPER
+    t = FakeTransport("h", {("sudo", "-n", HELPER, "docker", "list"): (0, LISTING, "")})
+    result = health.run_check(check, t)
+    assert (result.ok, result.detail) == (ok, detail)
+    assert str(result).startswith(f"docker {selector}: ")
+
+
+@pytest.mark.parametrize("state, health_status, ok", [
+    ("running", "healthy", True), ("running", None, True), ("running", "starting", False),
+    ("running", "unhealthy", False), ("restarting", None, False), ("paused", None, False)])
+def test_docker_healthcheck_states(make_config, state, health_status, ok):
+    from aptwarden import health
+
+    text = listing([container("c", "nginx", IMG_NGINX, state=state, health=health_status)], [])
+    t = FakeTransport("h", {("sudo", "-n", HELPER, "docker", "list"): (0, text, "")})
+    result = health.run_check(health_config(make_config, {"docker": "c"}), t)
+    assert result.ok is ok
+    if not ok:
+        assert result.detail == f"c {state}" + (f", {health_status}" if health_status else "")
+
+
+def test_docker_healthcheck_with_an_old_helper(make_config):
+    from aptwarden import health
+
+    t = FakeTransport("h", {
+        ("sudo", "-n", HELPER, "docker", "list"): (2, "", "unknown command: docker"),
+        ("sudo", "-n", HELPER, "version"): (0, "aptwarden-helper 4\n", "")})
+    result = health.run_check(health_config(make_config, {"docker": "web/nginx"}), t)
+    assert not result.ok and "needs version 5" in result.detail
+
+
+@pytest.mark.parametrize("bad", ["Web/nginx", "web/", "/x", "-x", "a b", "web/ngi nx"])
+def test_docker_healthcheck_selector_is_validated(make_config, bad):
+    from aptwarden.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        make_config(hosts=[{"name": "h", "healthchecks": [{"docker": bad}]}])
