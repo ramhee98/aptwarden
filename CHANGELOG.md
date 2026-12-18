@@ -3,13 +3,15 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
-## Unreleased
+## 0.12.0 (2026-12-18)
 
 ### Upgrade notes
 
 - **Copy `aptwarden-status-publish.service` again** (see "The systemd units are not
   part of the package" in the README) and run `systemctl daemon-reload`. No helper or
   configuration change is needed.
+- **`status.json` has new fields** (`reboot_required`, per host and at the top). The
+  existing fields are unchanged, so monitoring rules keep working.
 
 ### Fixes
 
