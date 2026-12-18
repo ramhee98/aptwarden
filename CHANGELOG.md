@@ -3,7 +3,12 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
-## Unreleased
+## 0.13.1 (2026-12-18)
+
+### Upgrade notes
+
+- No helper or configuration change is needed. `health.starting` (default `5m`) is
+  new and optional.
 
 ### Fixes
 
