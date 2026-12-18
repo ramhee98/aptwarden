@@ -131,9 +131,10 @@ class State:
         replaces the one before)."""
         with self.db:
             if replace:
-                for table in ("findings", "host_results"):
-                    self.db.execute(f"DELETE FROM {table} WHERE run_id = ? AND host = ?",
-                                    (run_id, record.host))
+                self.db.execute("DELETE FROM findings WHERE run_id = ? AND host = ?",
+                                (run_id, record.host))
+                self.db.execute("DELETE FROM host_results WHERE run_id = ? AND host = ?",
+                                (run_id, record.host))
             self.db.execute(
                 "INSERT INTO host_results VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_id, record.host, record.address, int(record.ok), record.error,
