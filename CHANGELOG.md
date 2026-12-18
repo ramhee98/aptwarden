@@ -3,12 +3,17 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
-## Unreleased
+## 0.13.0 (2026-12-18)
 
 ### Upgrade notes
 
-- **Helper 5** adds `docker list`. Only hosts with `docker.enabled` need it; all other
-  hosts keep working with helper 3 or 4.
+- **Helper 5** adds the `docker` commands (`list`, `targets`, `check`, `pull`, `up`,
+  `revert`). Only hosts with `docker.enabled` or a `docker` healthcheck need it; all
+  other hosts keep working with helper 3 or 4.
+- **Docker updates are off by default.** To use them, set `docker.update: true` on the
+  host, list the compose projects and containers in `/etc/aptwarden/docker-targets` on
+  the host (root-only), and install `docker-compose` (compose projects) and `python3`
+  (single containers) there. See "Docker containers" in the README.
 - **`status.json` has a new field** (`image_updates`, per host and at the top). The
   existing fields are unchanged.
 
@@ -22,7 +27,6 @@ commits.
   are asked, over HTTPS. Containers with a newer image show in the host's notes, as an
   `image updates` badge on the status page and as `image_updates` in `status.json`.
   `hosts check` shows the number of containers or why the inventory failed.
-  aptwarden does not update containers yet.
 - **Docker healthchecks.** `- docker: web/nginx` (a compose service), `web/*` (every
   service of a project) or a container name: every container it names must run and, if
   it has a healthcheck, be healthy. Useful on every Docker host, since an upgrade of

@@ -247,7 +247,7 @@ python3 -m venv --system-site-packages /opt/aptwarden
 # a release tag, not the latest commit of main (see "Installing a verified release")
 # --no-build-isolation: build with Debian's setuptools, so PyPI is never contacted
 /opt/aptwarden/bin/pip install --no-deps --no-build-isolation \
-    git+https://github.com/ramhee98/aptwarden@v0.12.0
+    git+https://github.com/ramhee98/aptwarden@v0.13.0
 # or from a wheel built with `pip wheel --no-deps -w dist .`
 ln -s /opt/aptwarden/bin/aptwarden /usr/local/bin/aptwarden
 
@@ -319,7 +319,7 @@ the service and the publish unit can no longer read. Read-only commands such as
 
 ```sh
 /opt/aptwarden/bin/pip install --no-deps --no-build-isolation \
-    git+https://github.com/ramhee98/aptwarden@v0.12.0
+    git+https://github.com/ramhee98/aptwarden@v0.13.0
 aptwarden version && aptwarden config check
 runuser -u aptwarden -- aptwarden hosts check
 ```
@@ -337,8 +337,8 @@ Notes on updating:
   git clone --quiet https://github.com/ramhee98/aptwarden /root/aptwarden-src
   git -C /root/aptwarden-src -c gpg.format=ssh \
       -c gpg.ssh.allowedSignersFile=/etc/aptwarden/release_signers \
-      -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag v0.12.0
-  git -C /root/aptwarden-src checkout --quiet v0.12.0
+      -c gpg.openpgp.program=false -c gpg.x509.program=false verify-tag v0.13.0
+  git -C /root/aptwarden-src checkout --quiet v0.13.0
   /opt/aptwarden/bin/pip install --no-deps --no-build-isolation /root/aptwarden-src
   ```
 
@@ -713,7 +713,7 @@ tags. Check it with the `release_signers` file from [Updating](#updating):
 ssh-keygen -Y verify -f /etc/aptwarden/release_signers \
     -I 32970397+ramhee98@users.noreply.github.com -n aptwarden-release \
     -s SHA256SUMS.sig < SHA256SUMS                 # Good "aptwarden-release" signature ...
-sha256sum --ignore-missing -c SHA256SUMS         # aptwarden-helper_4_all.deb: OK
+sha256sum --ignore-missing -c SHA256SUMS         # aptwarden-helper_5_all.deb: OK
 ```
 
 Or do without the signature: the build is reproducible, so building the package from
@@ -723,13 +723,13 @@ the verified tag gives the same checksum:
 # in a clone whose release tag you verified as in Updating ("Installing a verified release")
 git -C /root/aptwarden-src checkout --quiet vX.Y.Z
 /root/aptwarden-src/tools/build-helper-deb /tmp/helper-deb   # needs dpkg-deb and git
-sha256sum /tmp/helper-deb/aptwarden-helper_4_all.deb         # same as in SHA256SUMS
+sha256sum /tmp/helper-deb/aptwarden-helper_5_all.deb         # same as in SHA256SUMS
 ```
 
 **A single host,** or to try it:
 
 ```sh
-apt install ./aptwarden-helper_4_all.deb
+apt install ./aptwarden-helper_5_all.deb
 ```
 
 **Your own signed apt repository.** aptwarden deliberately runs no public apt
@@ -751,7 +751,7 @@ SignWith: REPO-KEY-FINGERPRINT
 
 ```sh
 # each new, verified version; only --outdir is served by the web server
-reprepro -b /srv/reprepro --outdir /var/www/apt includedeb aptwarden aptwarden-helper_4_all.deb
+reprepro -b /srv/reprepro --outdir /var/www/apt includedeb aptwarden aptwarden-helper_5_all.deb
 ```
 
 On each target, once: the repository's public key as
@@ -809,8 +809,8 @@ hosts need not update at the same time.
         state: latest
         update_cache: true
     # or without a repository:
-    # - ansible.builtin.copy: {src: aptwarden-helper_4_all.deb, dest: /var/cache/aptwarden-helper_4_all.deb}
-    # - ansible.builtin.apt: {deb: /var/cache/aptwarden-helper_4_all.deb}
+    # - ansible.builtin.copy: {src: aptwarden-helper_5_all.deb, dest: /var/cache/aptwarden-helper_5_all.deb}
+    # - ansible.builtin.apt: {deb: /var/cache/aptwarden-helper_5_all.deb}
     - name: the central host's key
       ansible.posix.authorized_key:
         user: aptwarden
@@ -1280,7 +1280,7 @@ vulnerability texts or addresses.
 {"generated_at": "2026-11-02T06:00:12Z", "last_run": "20261102T060001Z-3f9a",
  "hosts": 7, "hosts_failing": 0, "fixable": 12, "critical": 0, "high": 3, "kev": 0,
  "needs_attention": 0, "not_scanned": 0, "reboot_required": 1, "image_updates": 2,
- "aptwarden": "0.12.0",
+ "aptwarden": "0.13.0",
  "hosts_detail": [{"name": "web01", "scan_ok": true, "scanned_at": "2026-11-02T06:00:05Z",
                    "last_patch": "patched", "last_patch_at": "2026-10-30T02:00:41Z",
                    "fixable": 2, "critical": 0, "high": 1, "kev": 0,
@@ -1455,8 +1455,8 @@ configuration or `status.json`, the patch version for fixes, then tag the commit
 signed so that installations can verify it:
 
 ```sh
-git -c gpg.format=ssh -c user.signingkey=~/.ssh/release_ed25519.pub tag -s -m v0.12.0 v0.12.0
-git push origin v0.12.0
+git -c gpg.format=ssh -c user.signingkey=~/.ssh/release_ed25519.pub tag -s -m v0.13.0 v0.13.0
+git push origin v0.13.0
 ```
 
 Once all checks of the tag passed, CI creates the GitHub release with the helper
@@ -1465,10 +1465,10 @@ tag (`tools/build-helper-deb`, needs dpkg-deb), then sign the checksums with the
 release key and add the signature to the release:
 
 ```sh
-curl -fsSLO https://github.com/ramhee98/aptwarden/releases/download/v0.12.0/SHA256SUMS
+curl -fsSLO https://github.com/ramhee98/aptwarden/releases/download/v0.13.0/SHA256SUMS
 grep aptwarden-helper_ SHA256SUMS        # same as sha256sum of the local build
 ssh-keygen -Y sign -f ~/.ssh/release_ed25519 -n aptwarden-release SHA256SUMS
-gh release upload v0.12.0 SHA256SUMS.sig  # or attach it on the release page
+gh release upload v0.13.0 SHA256SUMS.sig  # or attach it on the release page
 ```
 
 CI also runs [bandit](https://bandit.readthedocs.io/) and CodeQL on `src`,
