@@ -3,7 +3,14 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
-## Unreleased
+## 0.11.2 (2026-12-18)
+
+### Upgrade notes
+
+- **No helper or configuration change is needed.**
+- **A patch run that changed a host takes a little longer:** it scans the changed
+  hosts once more at the end (on the test hosts about a minute, mostly CVSS lookups
+  without an NVD API key).
 
 ### Fixes
 
