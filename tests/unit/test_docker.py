@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 import subprocess
 from importlib import resources
@@ -252,6 +253,13 @@ def test_helper_docker_refuses_other_commands(tmp_path, args):
     assert log.read_text() == ""
 
 
+# The helper's PATH is fixed: on a machine with Docker (GitHub's Ubuntu runners) the
+# real one would answer, and a test must never talk to a real Docker.
+REAL_DOCKER = any(os.path.exists(f"{d}/docker") for d in ("/usr/sbin", "/usr/bin", "/sbin",
+                                                          "/bin"))
+
+
+@pytest.mark.skipif(REAL_DOCKER, reason="docker is installed on this machine")
 def test_helper_docker_not_installed(tmp_path):
     r = run_helper(tmp_path, "docker", "list")
     assert r.returncode == 3 and "docker not installed" in r.stderr
