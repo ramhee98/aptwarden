@@ -221,7 +221,8 @@ def test_helper_docker_list(tmp_path):
 def test_helper_formats_are_json_templates():
     text = resources.files("aptwarden").joinpath("helper/aptwarden-helper").read_text()
     formats = {line.split("=", 1)[0]: line.split("=", 1)[1].strip("'")
-               for line in text.splitlines() if line.startswith("DOCKER_")}
+               for line in text.splitlines()
+               if line.startswith("DOCKER_") and "_FORMAT=" in line}
     assert set(formats) == {"DOCKER_CONTAINER_FORMAT", "DOCKER_IMAGE_FORMAT"}
     for fmt in formats.values():
         # every value goes through the template's json function or is null
@@ -420,8 +421,8 @@ def test_report_with_docker(make_config, monkeypatch):
         hosts=[{"name": "web01", "docker": {"enabled": True}}, {"name": "db01"}],
         sources={"osv": {"enabled": False}}, enrich={"cvss": {"enabled": False}},
         docker={"registries": ["docker.io"]})
-    assert cfg.hosts[0].docker == {"enabled": True, "check_updates": True}
-    assert cfg.hosts[1].docker == {"enabled": False, "check_updates": True}
+    assert cfg.hosts[0].docker == {"enabled": True, "check_updates": True, "update": False}
+    assert cfg.hosts[1].docker == {"enabled": False, "check_updates": True, "update": False}
     tracker = json.dumps(fixture_json("tracker-trixie-subset.json.gz")).encode()
     http = hub()
     http.routes[("GET", TRACKER)] = Response(200, tracker)

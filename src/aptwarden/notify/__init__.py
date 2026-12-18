@@ -127,6 +127,12 @@ def _patch_lines(p, packages: bool = False) -> list[str]:
             lines += [f"      {b} -> {v}" for b, v in sorted(item["targets"].items())]
     for item in p.skipped_items:
         lines.append(f"  skipped {item['source_package']}: {item['skipped']}")
+    for item in p.docker_items:
+        for c in item["containers"]:
+            lines.append(f"  container {c['name']}: {c['image']} -> "
+                         f"{(c.get('latest_digest') or '?')[:19]}…")
+    for item in p.docker_skipped:
+        lines.append(f"  skipped container {item['label']}: {item['skipped']}")
     if p.snapshot:
         lines.append(f"  snapshot: {p.snapshot['name']} ({p.snapshot['target']})")
     if p.restarted:

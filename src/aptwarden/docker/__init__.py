@@ -397,3 +397,114 @@ def apply_digests(inv: DockerInventory, results: dict[str, str | Exception]) -> 
         image = inv.images.get(c.image_id)
         local = image.digests(ref.name) if image else set()
         c.update = CURRENT if result in local else AVAILABLE
+
+
+# --- updates ------------------------------------------------------------------------
+
+TARGETS_FILE = "/etc/aptwarden/docker-targets"
+_TARGET = re.compile(r"APTWARDEN-TARGET: (compose (?P<project>[a-z0-9][a-z0-9_-]{0,254}) "
+                     r"(?P<dir>/[A-Za-z0-9/._-]{0,4095})|container "
+                     r"(?P<name>[A-Za-z0-9][A-Za-z0-9_.-]{0,254}))")
+
+
+@dataclass
+class Targets:
+    """What the host's own allowlist (``docker targets``) allows to update."""
+    compose: dict[str, str] = field(default_factory=dict)  # project -> directory
+    containers: set[str] = field(default_factory=set)
+    problems: list[str] = field(default_factory=list)
+
+
+def parse_targets(text: str) -> Targets:
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "APTWARDEN-TARGETS: 1":
+        raise DockerListError("unexpected output from the helper's docker targets")
+    targets = Targets()
+    for line in lines[1:]:
+        if m := _TARGET.fullmatch(line.strip()):
+            if m["project"]:
+                targets.compose[m["project"]] = m["dir"]
+            else:
+                targets.containers.add(m["name"])
+        elif line.startswith("APTWARDEN-TARGET-PROBLEM: "):
+            if len(targets.problems) < MAX_PROBLEMS:
+                targets.problems.append(safe(line.removeprefix("APTWARDEN-TARGET-PROBLEM: ")
+                                             [:300]))
+        elif line.strip():
+            raise DockerListError("unexpected output from the helper's docker targets")
+    return targets
+
+
+@dataclass
+class UpdateTarget:
+    """One compose project (some of its services) or one single container to update."""
+    kind: str  # compose | container
+    name: str  # project or container name
+    containers: list[Container] = field(default_factory=list)  # as before the update
+    skipped: str = ""  # why it is not updated
+
+    @property
+    def services(self) -> list[str]:
+        return sorted({c.service for c in self.containers})
+
+    @property
+    def label(self) -> str:
+        if self.kind == "compose":
+            return f"{self.name} ({', '.join(self.services)})"
+        return self.name
+
+    def to_dict(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "label": self.label,
+                "containers": [{"name": c.name, "service": c.service, "image": c.image,
+                                "image_id": c.image_id, "latest_digest": c.latest_digest}
+                               for c in self.containers],
+                **({"skipped": self.skipped} if self.skipped else {})}
+
+
+def plan_updates(inv: DockerInventory) -> list[UpdateTarget]:
+    """The containers with a newer image for their tag, grouped: a compose project
+    with the services to update, or a single container."""
+    targets: dict[tuple[str, str], UpdateTarget] = {}
+    for c in inv.updates():
+        key = ("compose", c.project) if c.project else ("container", c.name)
+        targets.setdefault(key, UpdateTarget(*key)).containers.append(c)
+    return [targets[k] for k in sorted(targets)]
+
+
+def allow(planned: list[UpdateTarget], allowed: Targets) -> None:
+    """Mark what the host's allowlist does not allow (``skipped``)."""
+    for t in planned:
+        listed = t.name in (allowed.compose if t.kind == "compose" else allowed.containers)
+        if not listed:
+            t.skipped = f"not listed in {TARGETS_FILE} on the host"
+
+
+def verify_updated(targets: list[UpdateTarget], inv: DockerInventory) -> tuple[list[str],
+                                                                               list[str]]:
+    """After the update: every updated container runs a new image of its repository.
+    Returns (problems, notes); a problem fails the update."""
+    problems, notes = [], []
+    for t in targets:
+        for old in t.containers:
+            if t.kind == "compose":
+                now = [c for c in inv.containers
+                       if c.project == t.name and c.service == old.service]
+            else:
+                now = [c for c in inv.containers if c.name == old.name]
+            what = f"{t.name}/{old.service}" if t.kind == "compose" else old.name
+            if not now:
+                problems.append(f"{what}: no container after the update")
+                continue
+            ref = old.ref
+            for c in now:
+                image = inv.images.get(c.image_id)
+                digests = image.digests(ref.name) if image and ref else set()
+                if c.image_id == old.image_id:
+                    problems.append(f"{what}: {c.name} still runs the old image")
+                elif not digests:
+                    problems.append(f"{what}: {c.name} runs an image without a registry "
+                                    "digest")
+                elif old.latest_digest and old.latest_digest not in digests:
+                    notes.append(f"{what}: the registry had a newer image again by the "
+                                 "time it was pulled")
+    return problems, sorted(set(notes))

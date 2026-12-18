@@ -154,8 +154,52 @@ hosts:
   (web-nginx-1): nginx:1.27, …)`, an `image updates` badge on the status page and
   `image_updates` in `status.json`. Images referenced by digest count as pinned, images
   built or loaded on the host (no registry digest) as local; neither is checked.
-- **aptwarden does not update containers yet.** Pull and recreate them yourself
-  (`docker compose pull && docker compose up -d`).
+- **Updating** is opt-in per host and per compose project, see below.
+
+#### Updating compose projects
+
+With `docker.update: true` and `patch` in `policy.modes`, patch runs recreate the
+containers of compose services that have a newer image for their tag:
+
+```yaml
+hosts:
+  - name: apps01
+    docker: {enabled: true, update: true}
+    snapshot: {provider: proxmox, vmid: 120, type: lxc}
+    policy: {modes: [report, dry-run, patch], window: ["Sun 03:00-05:00"]}
+    healthchecks:
+      - docker: web/*
+      - http: https://web.example.org/healthz
+```
+
+On the host, list each project aptwarden may update in `/etc/aptwarden/docker-targets`
+(root-owned, not writable by others):
+
+```
+# compose PROJECT DIRECTORY
+compose web /srv/web
+```
+
+- **Root-only projects:** the directory, every directory above it, the compose files
+  (`compose.yaml`, `docker-compose.yml`, their `override` files) and `.env` must be
+  owned by root and not writable by group or others. A compose file is root on the
+  host (`privileged: true`, a bind mount of `/`): whoever may change it could use
+  aptwarden's helper to run anything. Files the compose file includes (`include:`,
+  `extends:`, `env_file:`) should be root-only too. `aptwarden patch --dry-run` notes
+  projects the host refuses and why.
+- **The flow:** `docker compose pull` of the services with a newer image (the running
+  containers stay as they are), the snapshot, `docker compose up --detach --no-build
+  --pull never --no-deps` for exactly these services, a check that each of them runs a
+  new image of its repository, then the healthchecks. Package updates of the same run
+  come first, so one snapshot covers both.
+- **Rollback:** to the snapshot, like packages. Without a snapshot provider, Docker
+  updates do not need `allow_without_snapshot`: aptwarden points each service's tag
+  back at its previous image and recreates it. Data the new image changed in volumes
+  (e.g. a database migration) stays changed, so a snapshot is still the safer net.
+- **No retry loop:** an image whose update was rolled back is not tried again for that
+  service; the next newer image is.
+- **Needs** helper 5 and `docker compose` (Debian: `docker-compose`) on the host.
+  Single containers (`docker run`) are not updated yet.
 
 ## Requirements
 

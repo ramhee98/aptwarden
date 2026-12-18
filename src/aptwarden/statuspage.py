@@ -512,9 +512,12 @@ def _host_section(rec: HostRecord, latest_error: str | None, patches: list[dict]
                      + _head("Started", "Status", "Packages", "Snapshot", "Reason"))
         for p in patches:
             # one package per line, never broken inside its "old → new"
-            pkgs = "<br>".join(f'<span class="pkg">{_e(name)} <code>{_e(change)}</code></span>'
-                               for name, change in
-                               (version_change(i, "→") for i in p.get("items", [])))
+            pkgs = "<br>".join(
+                [f'<span class="pkg">{_e(name)} <code>{_e(change)}</code></span>'
+                 for name, change in (version_change(i, "→") for i in p.get("items", []))]
+                + [f'<span class="pkg">{_e(c.get("name", "?"))} <code>{_e(c.get("image", ""))}'
+                   f'</code> (container)</span>'
+                   for i in p.get("docker_items", []) for c in i.get("containers", [])])
             snap = (p.get("snapshot") or {}).get("name", "-")
             parts.append(f"<tr><td>{_ts(p.get('started_at'), tz)}</td>"
                          f"<td>{_patch_badge(p.get('status'))}</td><td>{pkgs or '-'}</td>"

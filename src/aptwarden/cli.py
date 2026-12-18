@@ -671,6 +671,8 @@ def cmd_patches(args, cfg: config.Config) -> int:
         lines.append(row)
         lines += [f"    {name} {change}" for name, change in map(report.version_change,
                                                                     p["items"])]
+        lines += [f"    container {c['name']} {c['image']}"
+                  for i in p.get("docker_items", []) for c in i.get("containers", [])]
     print("\n".join(lines))
     return EXIT_OK
 

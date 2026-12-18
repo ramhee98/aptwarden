@@ -433,6 +433,10 @@
           "type": "boolean",
           "description": "Ask the registries whether a newer image exists for each container's tag"
         },
+        "update": {
+          "type": "boolean",
+          "description": "In patch runs (policy.modes patch), recreate containers that have a newer image for their tag, if /etc/aptwarden/docker-targets on the host lists them"
+        },
         "check_interval": {
           "$ref": "#/$defs/duration",
           "description": "How long a registry's answer is reused"
@@ -630,6 +634,10 @@
             },
             "check_updates": {
               "type": "boolean"
+            },
+            "update": {
+              "type": "boolean",
+              "description": "In patch runs (policy.modes patch), recreate containers that have a newer image for their tag, if /etc/aptwarden/docker-targets on the host lists them"
             }
           }
         }

@@ -58,6 +58,7 @@ DEFAULTS: dict = {
     "docker": {
         "enabled": False,
         "check_updates": True,
+        "update": False,  # recreate containers with newer images in patch runs
         "check_interval": "6h",
         "registries": ["docker.io", "ghcr.io", "quay.io", "lscr.io", "gcr.io",
                        "mcr.microsoft.com", "public.ecr.aws", "registry.gitlab.com"],
@@ -227,8 +228,9 @@ class HostConfig:
     healthchecks: list[dict] = field(default_factory=list)
     snapshot: dict = field(default_factory=lambda: {"provider": "none"})
     depends_on: list[str] = field(default_factory=list)
-    # enabled, check_updates: merged with the global docker section
-    docker: dict = field(default_factory=lambda: {"enabled": False, "check_updates": True})
+    # enabled, check_updates, update: merged with the global docker section
+    docker: dict = field(default_factory=lambda: {"enabled": False, "check_updates": True,
+                                                  "update": False})
 
 
 @dataclass
@@ -399,7 +401,7 @@ def from_dict(data: dict, path: Path | None = None) -> Config:
                 snapshot=snapshot,
                 depends_on=list(h.get("depends_on", [])),
                 docker={key: h.get("docker", {}).get(key, merged["docker"][key])
-                        for key in ("enabled", "check_updates")},
+                        for key in ("enabled", "check_updates", "update")},
             )
         )
     _check_dependencies(hosts)

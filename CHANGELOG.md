@@ -27,6 +27,15 @@ commits.
   service of a project) or a container name: every container it names must run and, if
   it has a healthcheck, be healthy. Useful on every Docker host, since an upgrade of
   Docker or containerd restarts the containers. Needs helper 5.
+- **Compose projects are updated in patch runs** with `docker.update: true`, for the
+  projects the host lists in `/etc/aptwarden/docker-targets` (root-only, like the
+  project's directory, compose files and `.env`). aptwarden pulls the newer images,
+  takes the snapshot, recreates exactly the services with a newer image (`up --no-build
+  --pull never --no-deps`), checks that they run the new images and runs the
+  healthchecks. Rollback goes to the snapshot; without one, the services' tags are
+  pointed back at the previous images and the services recreated. An image whose update
+  was rolled back is not tried again. Mails, the status page and `aptwarden patches`
+  list the updated containers.
 
 ## 0.12.0 (2026-12-18)
 

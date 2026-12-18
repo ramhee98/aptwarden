@@ -12,16 +12,25 @@
 # first simulates the transaction itself and refuses it if apt would install
 # anything that was not named with exactly that version, or remove anything.
 # docker list only reads: selected fields of the containers and their images.
+# docker pull/up/revert only act on compose projects listed in the root-only
+# /etc/aptwarden/docker-targets, whose directory and compose files are root-only.
 set -eu
 set -f  # no globbing of arguments
 
 HELPER_VERSION=5
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+DOCKER_TARGETS=/etc/aptwarden/docker-targets
+# root_only accepts paths owned by this uid, up to this directory
+ROOT_UID=0
+ROOT_TOP=/
 # Test hook for aptwarden's own test suite. Never honoured as root, so it has
 # no effect through sudo.
 if [ "$(id -u)" != 0 ] && [ -n "${APTWARDEN_HELPER_TESTBIN:-}" ]; then
     PATH=$APTWARDEN_HELPER_TESTBIN:$PATH
+    DOCKER_TARGETS=${APTWARDEN_HELPER_TESTTARGETS:-$DOCKER_TARGETS}
+    ROOT_UID=$(id -u)
+    ROOT_TOP=${APTWARDEN_HELPER_TESTTOP:-/}
 fi
 export PATH
 export LC_ALL=C.UTF-8
@@ -120,6 +129,227 @@ check_inst() {
     esac
 }
 
+# --- docker ---------------------------------------------------------------
+# What may be updated is listed on the host itself, in a root-only file:
+#   compose PROJECT DIRECTORY     a compose project, run in DIRECTORY
+#   container NAME                a single container
+# A compose file chosen by the caller would be root (privileged: true, a bind
+# mount of /), so the caller only names a listed project, and its directory,
+# compose files and .env must be root-only too.
+COMPOSE_FILES="compose.yaml compose.yml docker-compose.yaml docker-compose.yml
+    compose.override.yaml compose.override.yml docker-compose.override.yaml
+    docker-compose.override.yml .env"
+
+# root_only PATH: PATH and every directory above it are owned by root, not
+# writable by group or others, and no symlinks.
+root_only() {
+    p=$1
+    while :; do
+        if [ ! -e "$p" ] || [ -L "$p" ]; then
+            return 1
+        fi
+        owner=$(stat -c %u -- "$p") || return 1
+        mode=$(stat -c %a -- "$p") || return 1
+        if [ "$owner" != "$ROOT_UID" ] || [ $((0$mode & 022)) -ne 0 ]; then
+            return 1
+        fi
+        [ "$p" != / ] && [ "$p" != "$ROOT_TOP" ] || return 0
+        p=$(dirname -- "$p")
+    done
+}
+
+valid_project() {
+    case "$1" in ''|*[!a-z0-9_-]*|[!a-z0-9]*) return 1 ;; esac
+}
+
+valid_name() {
+    case "$1" in ''|*[!A-Za-z0-9_.-]*|[!A-Za-z0-9]*) return 1 ;; esac
+}
+
+valid_dir() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    case "$1" in *[!A-Za-z0-9/._-]*|*/../*|*/..|*/./*|*/.|*//*) return 1 ;; esac
+}
+
+# Prints why a compose directory must not be used, nothing if it is fine.
+compose_problem() {
+    dir=$1
+    if ! root_only "$dir"; then
+        echo "$dir or a directory above it is not root-only"
+        return 0
+    fi
+    main=
+    for f in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+        if [ -e "$dir/$f" ]; then
+            main=$f
+        fi
+    done
+    if [ -z "$main" ]; then
+        echo "no compose file in $dir"
+        return 0
+    fi
+    for f in $COMPOSE_FILES; do
+        if [ -e "$dir/$f" ] || [ -L "$dir/$f" ]; then
+            if [ ! -f "$dir/$f" ] || ! root_only "$dir/$f"; then
+                echo "$dir/$f is not a root-only file"
+                return 0
+            fi
+        fi
+    done
+}
+
+# Reads the targets file: one "OK kind name [dir]" or "PROBLEM lineno text" per line.
+read_targets() {
+    if ! root_only "$DOCKER_TARGETS"; then
+        echo "PROBLEM 0 $DOCKER_TARGETS is not a root-only file"
+        return 0
+    fi
+    lineno=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        # shellcheck disable=SC2086 # split into words, globbing is off
+        set -- $line
+        case "${1:-#}" in '#'*) continue ;; esac
+        if [ "$1" = compose ] && [ "$#" -eq 3 ] && valid_project "$2" && valid_dir "$3"; then
+            problem=$(compose_problem "$3")
+            if [ -n "$problem" ]; then
+                echo "PROBLEM $lineno compose $2: $problem"
+            else
+                echo "OK compose $2 $3"
+            fi
+        elif [ "$1" = container ] && [ "$#" -eq 2 ] && valid_name "$2"; then
+            echo "OK container $2"
+        else
+            echo "PROBLEM $lineno expected 'compose PROJECT DIRECTORY' or 'container NAME'"
+        fi
+    done <"$DOCKER_TARGETS"
+}
+
+docker_targets() {
+    echo "APTWARDEN-TARGETS: 1"
+    [ -e "$DOCKER_TARGETS" ] || [ -L "$DOCKER_TARGETS" ] || exit 0
+    read_targets | while read -r status rest; do
+        if [ "$status" = OK ]; then
+            echo "APTWARDEN-TARGET: $rest"
+        else
+            echo "APTWARDEN-TARGET-PROBLEM: line $rest"
+        fi
+    done
+}
+
+# find_target KIND NAME: dies unless the targets file lists it and it is safe to
+# use; sets target_dir for compose.
+find_target() {
+    valid_project "$2" || valid_name "$2" || die "invalid name: $2"
+    [ -e "$DOCKER_TARGETS" ] || die "$DOCKER_TARGETS does not exist: nothing may be updated"
+    target_dir=
+    found=
+    targets=$(read_targets)
+    while read -r status a b c rest; do
+        if [ "$status" = OK ] && [ "$a" = "$1" ] && [ "$b" = "$2" ]; then
+            found=yes
+            target_dir=$c
+        elif [ "$status" = PROBLEM ] && [ "$b" = "$1" ] && [ "$c" = "$2:" ]; then
+            die "$DOCKER_TARGETS line $a: $b $c $rest"
+        elif [ "$status" = PROBLEM ] && [ "$a" = 0 ]; then
+            die "$b $c $rest"
+        fi
+    done <<EOF
+$targets
+EOF
+    [ -n "$found" ] || die "$1 $2 is not listed in $DOCKER_TARGETS"
+}
+
+check_services() {
+    [ "$#" -le 100 ] || die "too many services"
+    for svc in "$@"; do
+        valid_name "$svc" || die "invalid service: $svc"
+    done
+}
+
+compose_ready() {
+    docker compose version >/dev/null 2>&1 || {
+        echo "docker compose not installed" >&2
+        exit 3
+    }
+}
+
+docker_compose() {
+    # in the project's directory, as the project's own name
+    (cd -- "$target_dir" && docker compose --project-name "$name" "$@")
+}
+
+# revert_compose SERVICE=IMAGE-ID...: point each service's image reference back at
+# the image it ran before, then recreate the services with it.
+revert_compose() {
+    [ "$#" -le 100 ] || die "too many services"
+    services=
+    for arg in "$@"; do
+        svc=${arg%%=*}
+        image=${arg#*=}
+        valid_name "$svc" || die "invalid service: $svc"
+        case "$image" in
+            sha256:*) ;;
+            *) die "invalid image id: $image" ;;
+        esac
+        case "${image#sha256:}" in
+            *[!0-9a-f]*|"") die "invalid image id: $image" ;;
+        esac
+        [ "${#image}" -eq 71 ] || die "invalid image id: $image"
+        id=$(docker container ls --all --quiet --no-trunc \
+            --filter "label=com.docker.compose.project=$name" \
+            --filter "label=com.docker.compose.service=$svc" | head -n 1)
+        [ -n "$id" ] || die "no container of $name/$svc"
+        ref=$(docker container inspect --format '{{.Config.Image}}' "$id")
+        case "$ref" in
+            ''|*[!A-Za-z0-9._:/-]*|[!A-Za-z0-9]*) die "cannot revert $name/$svc: image $ref" ;;
+        esac
+        [ "$(docker image inspect --format '{{.Id}}' "$image")" = "$image" ] ||
+            die "image $image of $name/$svc is gone"
+        docker tag "$image" "$ref"
+        services="$services $svc"
+    done
+    # shellcheck disable=SC2086 # validated service names
+    docker_compose up --detach --no-build --pull never --no-deps $services
+}
+
+docker_list() {
+    # Read only. Prints selected fields of every container and of the images
+    # they run, one JSON object per line. Never the whole inspect output: the
+    # environment of a container often holds passwords.
+    ids=$(docker container ls --all --quiet --no-trunc) || {
+        echo "aptwarden-helper: docker container ls failed" >&2
+        exit 1
+    }
+    for id in $ids; do
+        case "$id" in
+            *[!0-9a-f]*|"") die "unexpected container id from docker: $id" ;;
+        esac
+    done
+    # shellcheck disable=SC2086
+    set -- $ids
+    echo "APTWARDEN-DOCKER: 1 containers=$#"
+    [ "$#" -gt 0 ] || exit 0
+    # A container removed since the listing makes inspect fail for it alone;
+    # the others are still printed.
+    # shellcheck disable=SC2086 # ids are checked hex strings
+    docker container inspect --format "C $DOCKER_CONTAINER_FORMAT" $ids || :
+    # shellcheck disable=SC2086
+    images=$(docker container inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u) || :
+    for image in $images; do
+        case "$image" in
+            sha256:*) ;;
+            *) die "unexpected image id from docker: $image" ;;
+        esac
+        case "${image#sha256:}" in
+            *[!0-9a-f]*|"") die "unexpected image id from docker: $image" ;;
+        esac
+    done
+    [ -n "$images" ] || exit 0
+    # shellcheck disable=SC2086
+    docker image inspect --format "I $DOCKER_IMAGE_FORMAT" $images || :
+}
+
 cmd=${1:-}
 [ "$#" -gt 0 ] && shift
 
@@ -208,44 +438,47 @@ EOF
         exec systemctl reboot
         ;;
     docker)
-        # Read only. Prints selected fields of every container and of the images
-        # they run, one JSON object per line. Never the whole inspect output: the
-        # environment of a container often holds passwords.
-        if [ "$#" -ne 1 ] || [ "$1" != list ]; then
-            die "usage: docker list"
-        fi
+        [ "$#" -gt 0 ] || die "usage: docker list|targets|pull|up|revert ..."
+        sub=$1
+        shift
         command -v docker >/dev/null 2>&1 || { echo "docker not installed" >&2; exit 3; }
-        ids=$(docker container ls --all --quiet --no-trunc) || {
-            echo "aptwarden-helper: docker container ls failed" >&2
-            exit 1
-        }
-        for id in $ids; do
-            case "$id" in
-                *[!0-9a-f]*|"") die "unexpected container id from docker: $id" ;;
-            esac
-        done
-        # shellcheck disable=SC2086
-        set -- $ids
-        echo "APTWARDEN-DOCKER: 1 containers=$#"
-        [ "$#" -gt 0 ] || exit 0
-        # A container removed since the listing makes inspect fail for it alone;
-        # the others are still printed.
-        # shellcheck disable=SC2086 # ids are checked hex strings
-        docker container inspect --format "C $DOCKER_CONTAINER_FORMAT" $ids || :
-        # shellcheck disable=SC2086
-        images=$(docker container inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u) || :
-        for image in $images; do
-            case "$image" in
-                sha256:*) ;;
-                *) die "unexpected image id from docker: $image" ;;
-            esac
-            case "${image#sha256:}" in
-                *[!0-9a-f]*|"") die "unexpected image id from docker: $image" ;;
-            esac
-        done
-        [ -n "$images" ] || exit 0
-        # shellcheck disable=SC2086
-        docker image inspect --format "I $DOCKER_IMAGE_FORMAT" $images || :
+        case "$sub" in
+            list)
+                [ "$#" -eq 0 ] || die "usage: docker list"
+                docker_list
+                ;;
+            targets)
+                [ "$#" -eq 0 ] || die "usage: docker targets"
+                docker_targets
+                ;;
+            pull|up)
+                if [ "$#" -lt 3 ] || [ "$1" != compose ]; then
+                    die "usage: docker $sub compose PROJECT SERVICE..."
+                fi
+                name=$2
+                shift 2
+                find_target compose "$name"
+                check_services "$@"
+                compose_ready
+                if [ "$sub" = pull ]; then
+                    docker_compose pull --quiet "$@"
+                else
+                    # only the named services, only the images pulled before
+                    docker_compose up --detach --no-build --pull never --no-deps "$@"
+                fi
+                ;;
+            revert)
+                if [ "$#" -lt 3 ] || [ "$1" != compose ]; then
+                    die "usage: docker revert compose PROJECT SERVICE=IMAGE-ID..."
+                fi
+                name=$2
+                shift 2
+                find_target compose "$name"
+                compose_ready
+                revert_compose "$@"
+                ;;
+            *) die "usage: docker list|targets|pull|up|revert ..." ;;
+        esac
         ;;
     *)
         die "unknown command: ${cmd:-<none>} (version|update|simulate|install|needrestart|pin|reboot|docker)"

@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
-from aptwarden import health
+from aptwarden import docker, health
 from aptwarden.config import HostConfig, parse_duration
 from aptwarden.definitions import Definition
 from aptwarden.inventory import (
@@ -63,7 +63,8 @@ ALERT_STATUSES = frozenset({"rolled-back", "needs-manual-rollback", "failed", "r
 # The host is in a broken patched state: its snapshot is needed for a rollback.
 NEEDS_SNAPSHOT_STATUSES = frozenset({"needs-manual-rollback", "failed", "rollback-failed"})
 # Stages before anything on the host changes (package lists aside).
-UNCHANGED_STAGES = frozenset({"plan", "preflight", "simulate", "preflight-health", "snapshot"})
+UNCHANGED_STAGES = frozenset({"plan", "preflight", "simulate", "pull", "preflight-health",
+                              "snapshot"})
 # Statuses after which the host was changed.
 CHANGED_STATUSES = frozenset({"patched", "rolled-back", "needs-manual-rollback", "failed",
                               "rollback-failed"})
@@ -176,6 +177,11 @@ class HostPatchResult:
     started_at: str = field(default_factory=utcnow)
     finished_at: str = ""
     scope: str = "security"  # policy.patch_scope: security | release
+    # Docker updates (docker.update): UpdateTarget.to_dict() of what is updated or skipped
+    docker_items: list[dict] = field(default_factory=list)
+    docker_skipped: list[dict] = field(default_factory=list)
+    packages_changed: bool = False  # the install ran and was verified
+    docker_changed: bool = False  # containers were (or may have been) recreated
 
     @property
     def alert(self) -> bool:
@@ -280,22 +286,26 @@ class PatchRunner:
                 result.notes.append("manual severity override: auto-patch "
                                     + ", ".join(policy["auto_patch_severities"]))
             items = planner.group(planner.select(findings, policy))
-            if not items:
-                result.status = "nothing-to-do"
-                result.reason = policy_skip_reason(findings, policy)
-                return
+        planned = self._docker_planned(result, host, inv)
+        apt_wanted = release or bool(items)
+        if not apt_wanted and not planned:
+            result.status = "nothing-to-do"
+            result.reason = policy_skip_reason(findings, policy)
+            return
 
         result.stage = "preflight"
         r = self._helper(t, host, "version", timeout=30)
-        if problem := explain_helper_failure(r, host.ssh.helper, "patch"):
-            raise PatchAbort(problem)
+        for feature in ("patch", "docker") if planned else ("patch",):
+            if problem := explain_helper_failure(r, host.ssh.helper, feature):
+                raise PatchAbort(problem)
         if not result.dry_run and not host.healthchecks:
             raise PatchAbort("no healthchecks configured; auto-patching requires them")
         snapshots = not isinstance(provider, NoSnapshots)
         if release and not snapshots:
             raise PatchAbort("patch_scope release needs a snapshot provider "
                              "(allow_without_snapshot does not apply to it)")
-        if not snapshots and not policy["allow_without_snapshot"]:
+        # Docker updates alone can go back to the previous images without a snapshot
+        if apt_wanted and not snapshots and not policy["allow_without_snapshot"]:
             raise PatchAbort("no snapshot provider; set policy.allow_without_snapshot to patch "
                              "without a safety net")
         if release and inv.os_id not in ("debian", "ubuntu"):
@@ -308,6 +318,10 @@ class PatchRunner:
             raise PatchAbort(problem)
 
         result.stage = "plan"
+        docker_targets = self._plan_docker(result, host, t, planned) if planned else []
+        if not apt_wanted:
+            self._docker_only(result, host, inv, t, provider, docker_targets, snapshots)
+            return
         self._helper(t, host, "update", timeout=600).check()
         # Everything below reads apt's view without root. If apt cannot read a sources
         # file it only warns and offers nothing from it, which would look like "no
@@ -325,9 +339,14 @@ class PatchRunner:
         result.items = [i.to_dict() for i in active]
         result.skipped_items = [i.to_dict() for i in items if i.skipped]
         if not active:
+            reason = ("; ".join(f"{i.source_package}: {i.skipped}" for i in items)
+                      or f"no pending updates in {inv.codename}")
+            if docker_targets:
+                result.notes.append(f"packages: {reason}")
+                self._docker_only(result, host, inv, t, provider, docker_targets, snapshots)
+                return
             result.status = "nothing-to-do"
-            result.reason = ("; ".join(f"{i.source_package}: {i.skipped}" for i in items)
-                             or f"no pending updates in {inv.codename}")
+            result.reason = reason
             return
         targets = {b: v for i in active for b, v in i.targets.items()
                    if not release or apt.base_name(b) not in approved_new}
@@ -364,8 +383,10 @@ class PatchRunner:
             if not host.healthchecks:
                 result.notes.append("no healthchecks configured: a real run would abort")
             result.status = "dry-run"
-            result.reason = f"would upgrade {len(targets)} packages" + self._scope_note(result)
+            result.reason = (f"would upgrade {len(targets)} packages" + self._scope_note(result)
+                             + self._docker_note(docker_targets, "would update"))
             return
+        self._docker_pull(result, host, t, docker_targets)
 
         result.stage = "preflight-health"
         before = health.run_all(host.healthchecks, t)
@@ -398,6 +419,9 @@ class PatchRunner:
                                  + (out.stderr or out.stdout).strip()[-800:])
         self._verify(t, targets, install_args, packages_before, inv.arch)
         self._verify_release(t, release_before)
+        result.packages_changed = True
+
+        self._docker_apply(result, host, t, docker_targets)
 
         result.stage = "restart"
         self._restart(result, host, t)
@@ -407,10 +431,177 @@ class PatchRunner:
         result.health_after = [str(c) for c in after]
         if all(c.ok for c in after):
             result.status = "patched"
-            result.reason = f"upgraded {len(targets)} packages" + self._scope_note(result)
+            result.reason = (f"upgraded {len(targets)} packages" + self._scope_note(result)
+                             + self._docker_note(docker_targets, "updated"))
             return
         failed = "; ".join(str(c) for c in after if not c.ok)
         self._after_failure(result, host, t, provider, ref, f"healthchecks failed: {failed}")
+
+    # --- Docker ------------------------------------------------------------------
+
+    def _docker_planned(self, result: HostPatchResult, host: HostConfig,
+                        inv: HostInventory) -> list[docker.UpdateTarget]:
+        """Containers with a newer image for their tag, if the host updates Docker. An
+        image whose update was rolled back is not tried again: only a newer one is."""
+        if not host.docker.get("update") or inv.docker is None or inv.docker.error:
+            return []
+        failed = self._failed_images(host.name)
+        planned = []
+        for target in docker.plan_updates(inv.docker):
+            keys = {c.name: (target.kind, target.name, c.service, c.image, c.latest_digest)
+                    for c in target.containers}
+            blocked = [c for c in target.containers if keys[c.name] in failed]
+            for c in blocked:
+                result.notes.append(
+                    f"{c.label}: not trying {c.image} ({(c.latest_digest or '')[:19]}…) again, "
+                    f"its update failed on {failed[keys[c.name]]}; waiting for a newer image")
+            target.containers = [c for c in target.containers if c not in blocked]
+            if target.containers:
+                planned.append(target)
+        return planned
+
+    def _failed_images(self, host: str) -> dict[tuple, str]:
+        """{(kind, project or container, service, image reference, digest): date} of
+        Docker updates that failed in runs that
+        only updated containers (in a run that also installed packages the image may not
+        be what broke)."""
+        failed: dict[tuple[str, str], str] = {}
+        for p in self.state.patches(host, 100, skipped=False):
+            if p.get("status") not in ALERT_STATUSES or not p.get("docker_changed") \
+                    or p.get("packages_changed") or p.get("items"):
+                continue
+            for item in p.get("docker_items", []):
+                for c in item.get("containers", []):
+                    if c.get("latest_digest"):
+                        key = (item.get("kind"), item.get("name"), c.get("service", ""),
+                               c.get("image", ""), c["latest_digest"])
+                        failed.setdefault(key, (p.get("started_at") or "")[:10])
+        return failed
+
+    def _plan_docker(self, result: HostPatchResult, host: HostConfig, t: Transport,
+                     planned: list[docker.UpdateTarget]) -> list[docker.UpdateTarget]:
+        """What the host's own allowlist allows of the planned updates."""
+        r = self._helper(t, host, "docker", "targets", timeout=60)
+        if not r.ok:
+            raise PatchAbort("helper docker targets failed: "
+                             + ((r.stderr or r.stdout).strip()[-300:] or "no output"))
+        try:
+            allowed = docker.parse_targets(r.stdout)
+        except docker.DockerListError as e:
+            raise PatchAbort(str(e)) from None
+        result.notes += [f"{docker.TARGETS_FILE}: {p}" for p in allowed.problems]
+        docker.allow(planned, allowed)
+        for target in planned:
+            if target.kind == "container" and not target.skipped:
+                target.skipped = "single containers are not updated yet"
+        active = [x for x in planned if not x.skipped]
+        result.docker_items = [x.to_dict() for x in active]
+        result.docker_skipped = [x.to_dict() for x in planned if x.skipped]
+        if result.docker_skipped:
+            result.notes.append("containers not updated: " + "; ".join(
+                f"{x['label']}: {x['skipped']}" for x in result.docker_skipped))
+        return active
+
+    @staticmethod
+    def _docker_note(targets: list[docker.UpdateTarget], verb: str) -> str:
+        return f"; {verb} {', '.join(x.label for x in targets)}" if targets else ""
+
+    def _docker_pull(self, result: HostPatchResult, host: HostConfig, t: Transport,
+                     targets: list[docker.UpdateTarget]) -> None:
+        """Pull the new images. The running containers stay as they are."""
+        if not targets:
+            return
+        result.stage = "pull"
+        for x in targets:
+            r = self._helper(t, host, "docker", "pull", "compose", x.name, *x.services,
+                             timeout=1800)
+            if not r.ok:
+                raise PatchAbort(f"docker pull {x.name} failed, nothing changed: "
+                                 + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
+
+    def _docker_apply(self, result: HostPatchResult, host: HostConfig, t: Transport,
+                      targets: list[docker.UpdateTarget]) -> None:
+        """Recreate the containers with the pulled images and check that they run them."""
+        if not targets:
+            return
+        result.stage = "docker"
+        result.docker_changed = True
+        for x in targets:
+            r = self._helper(t, host, "docker", "up", "compose", x.name, *x.services,
+                             timeout=1800)
+            if not r.ok:
+                raise TransportError(f"docker compose up {x.name} failed: "
+                                     + ((r.stderr or r.stdout).strip()[-500:] or "no output"))
+        inv = docker.collect(t, host.ssh.helper)
+        if inv.error:
+            raise TransportError(f"containers after the update unknown: {inv.error}")
+        problems, notes = docker.verify_updated(targets, inv)
+        result.notes += notes
+        if problems:
+            raise TransportError("docker update: " + "; ".join(problems))
+
+    def _docker_only(self, result: HostPatchResult, host: HostConfig, inv: HostInventory,
+                     t: Transport, provider: SnapshotProvider,
+                     targets: list[docker.UpdateTarget], snapshots: bool) -> None:
+        """The pipeline when only containers are updated."""
+        if not targets:
+            result.status = "nothing-to-do"
+            result.reason = ("; ".join(f"{x['label']}: {x['skipped']}"
+                                       for x in result.docker_skipped)
+                             or "no container may be updated")
+            return
+        if result.dry_run:
+            result.health_before = [str(c) for c in health.run_all(host.healthchecks, t)]
+            if not host.healthchecks:
+                result.notes.append("no healthchecks configured: a real run would abort")
+            result.status = "dry-run"
+            result.reason = self._docker_note(targets, "would update")[2:]
+            return
+        self._docker_pull(result, host, t, targets)
+        result.stage = "preflight-health"
+        before = health.run_all(host.healthchecks, t)
+        result.health_before = [str(c) for c in before]
+        if not all(c.ok for c in before):
+            raise PatchAbort("healthchecks fail before patching: "
+                             + "; ".join(str(c) for c in before if not c.ok))
+        ref = None
+        if snapshots:
+            result.stage = "snapshot"
+            name = snapshot_name(result.run_id)
+            what = "docker: " + ", ".join(x.label for x in targets)
+            ref = provider.create(name, f"aptwarden {result.run_id}: " + what[:200])
+            self.state.add_snapshot(ref.provider, ref.target, ref.name, host.name, result.run_id)
+            result.snapshot = asdict(ref)
+        self._docker_apply(result, host, t, targets)
+        result.stage = "healthcheck"
+        after = self._health(t, host)
+        result.health_after = [str(c) for c in after]
+        if all(c.ok for c in after):
+            result.status = "patched"
+            result.reason = self._docker_note(targets, "updated")[2:]
+            return
+        failed = "; ".join(str(c) for c in after if not c.ok)
+        self._after_failure(result, host, t, provider, ref, f"healthchecks failed: {failed}")
+
+    def _docker_revert(self, result: HostPatchResult, host: HostConfig, t: Transport) -> str:
+        """Without a snapshot: recreate the updated containers with their previous
+        images. Returns what went wrong, "" if every revert worked. Data the new images
+        changed in volumes stays changed."""
+        errors = []
+        for item in result.docker_items:
+            if item["kind"] != "compose":
+                continue
+            args = sorted({f"{c['service']}={c['image_id']}" for c in item["containers"]})
+            try:
+                r = self._helper(t, host, "docker", "revert", "compose", item["name"], *args,
+                                 timeout=1800)
+            except TransportError as e:
+                errors.append(f"{item['name']}: {e}")
+                continue
+            if not r.ok:
+                errors.append(f"{item['name']}: "
+                              + ((r.stderr or r.stdout).strip()[-300:] or "no output"))
+        return "; ".join(errors)
 
     @staticmethod
     def _scope_note(result: HostPatchResult) -> str:
@@ -521,6 +712,33 @@ class PatchRunner:
                               result.to_dict())
         return result
 
+    def _revert_without_snapshot(self, result: HostPatchResult, host: HostConfig,
+                                 t: Transport) -> None:
+        """Docker updates went wrong and there is no snapshot: go back to the previous
+        images. Installed packages cannot be rolled back this way."""
+        if host.policy["rollback"] != "auto":
+            result.status = "failed"
+            result.reason += " (no snapshot; containers not reverted, rollback: manual)"
+            return
+        result.stage = "rollback"
+        try:
+            error = self._docker_revert(result, host, t)
+        except Exception as e:  # noqa: BLE001 - must end in a stored status and an alert
+            log.exception("docker revert crashed", extra={"host": host.name})
+            error = safe(f"unexpected error: {type(e).__name__}: {e}")
+        if error:
+            result.status = "rollback-failed"
+            result.reason += f"; reverting the containers failed: {error}"
+            return
+        self._health_after_rollback(result, t, host)
+        result.reason += "; containers reverted to their previous images (volumes keep " \
+                         "their changes)"
+        if result.packages_changed:
+            result.status = "failed"
+            result.reason += "; packages not rolled back (no snapshot)"
+        else:
+            result.status = "rolled-back"
+
     def _health_after_rollback(self, result: HostPatchResult, t: Transport,
                                host: HostConfig) -> None:
         after = self._health(t, host)
@@ -622,6 +840,9 @@ class PatchRunner:
                        provider: SnapshotProvider, ref: SnapshotRef | None,
                        message: str) -> None:
         result.reason = message
+        if ref is None and result.docker_changed:
+            self._revert_without_snapshot(result, host, t)
+            return
         if ref is None:
             result.status = "failed"
             result.reason += " (no snapshot to roll back to)"

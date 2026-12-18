@@ -331,9 +331,38 @@ token services only on a listed registry's host or a known separate one
 the URL is validated by the reference parser. Answers are cached in `cache.db` for
 `docker.check_interval`; failures are not cached.
 
-Updating containers (pull, recreate, healthcheck, rollback; Compose projects and single
-containers) is the next phase. It will need a root-owned allowlist on the host, since a
-compose file or container configuration chosen by the central host would be root.
+**Updating compose projects** (`docker.update`) is part of the patch pipeline:
+
+```
+plan (+ docker targets) → preflight → simulate → pull → snapshot → apply → docker up →
+verify → restart → healthcheck ─┬─ ok → patched
+                                └─ fail → rollback (snapshot, or previous images)
+```
+
+A compose file is root on the host, so the helper only acts on projects listed in the
+root-only `/etc/aptwarden/docker-targets` (`compose PROJECT DIRECTORY`), and only if the
+directory, every directory above it, the compose files and `.env` are owned by root and
+not writable by group or others (no symlinks). The caller names a listed project and
+validated service names; the helper runs compose in the listed directory with the
+project's name: `pull --quiet SERVICE…`, then `up --detach --no-build --pull never
+--no-deps SERVICE…`, so only the named services are recreated, only with the images
+pulled before. Pulling changes no running container and happens before the snapshot
+(an abort there changes nothing).
+
+After `up`, aptwarden lists the containers again: each updated service must run an
+image other than before, with a repository digest of its reference. A failure is
+handled like a failed install: rollback to the snapshot. Without a snapshot provider
+Docker updates are allowed (packages still need `allow_without_snapshot`): the helper's
+`docker revert` points each service's reference back at its previous image id (taken
+from the result) with `docker tag` and recreates the services. Volumes are not
+reverted. A result records `packages_changed` and `docker_changed`; if packages were
+installed too, a revert leaves the run `failed`.
+
+The (service, reference, digest) of an update that failed in a run without package
+changes is not tried again, so an hourly patch timer does not recreate a service every
+hour; the next newer image is tried.
+
+Single containers (`docker run`) are the next step.
 
 ## Custom definitions
 
@@ -454,5 +483,5 @@ from systemd credentials (`*_file` keys) and never stored inline. On the target 
    needrestart/reboot, automatic rollback, cleanup, maintenance windows, live
    integration tests.
 5. Static status page (done). Later: Trivy plugin for Docker images.
-6. Docker: inventory and newer images per tag, `docker` healthcheck (done). Next:
-   updating Compose projects, then single containers, then Trivy.
+6. Docker: inventory and newer images per tag, `docker` healthcheck, updating compose
+   projects (done). Next: single containers, then Trivy.
