@@ -103,7 +103,8 @@ def host_notes(inv: HostInventory, findings: list[Finding] | None = None) -> lis
     if note := inventory.support_note(inv):
         notes.append(note)
     if inv.facts.get("reboot_required") == "yes":
-        notes.append("reboot required")
+        pkgs = inv.facts.get("reboot_required_pkgs", "").split()
+        notes.append("reboot required" + (f" by {', '.join(pkgs)}" if pkgs else ""))
     if inv.facts.get("unattended_upgrade_periodic", "0") not in ("", "0"):
         notes.append("unattended-upgrades is active (patches bypass aptwarden's safety net)")
     return notes

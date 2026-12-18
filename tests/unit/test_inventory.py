@@ -252,3 +252,34 @@ def test_collect_unreadable_sources():
     note, = [n for n in host_notes(inv) if "apt cannot read" in n]
     assert note.startswith("apt cannot read /etc/apt/sources.list without root, so aptwarden "
                            "sees none of its repositories")
+
+
+def test_collect_reboot_required_packages():
+    from aptwarden.runner import host_notes
+
+    cmds = debian_host_commands()
+    cmds[("sh", "*")] = (0, "kernel=6.12.57+deb13-amd64\nreboot_required=yes\n"
+                            "reboot_required_pkgs=libc6 linux-image-6.12.57+deb13-amd64 "
+                            "libc6 \x1b[31mevil libssl3t64:amd64 \n", "")
+    inv = collect(FakeTransport("web01", cmds))
+    # names only, sorted and once: control characters and arch qualifiers are dropped
+    assert inv.facts["reboot_required_pkgs"] == "libc6 linux-image-6.12.57+deb13-amd64"
+    assert "reboot required by libc6, linux-image-6.12.57+deb13-amd64" in host_notes(inv)
+    cmds[("sh", "*")] = (0, "reboot_required=yes\n", "")  # no .pkgs file
+    inv = collect(FakeTransport("web01", cmds))
+    assert "reboot_required_pkgs" not in inv.facts
+    assert "reboot required" in host_notes(inv)
+
+
+def test_facts_script_reads_the_reboot_packages(tmp_path):
+    import subprocess
+
+    from aptwarden.inventory import FACTS_SCRIPT
+
+    (tmp_path / "reboot-required").touch()
+    (tmp_path / "reboot-required.pkgs").write_text("linux-image-amd64\nlibc6\nlibc6\n")
+    script = FACTS_SCRIPT.replace("/run/", f"{tmp_path}/")
+    facts = parse_facts(subprocess.run(["sh", "-c", script], capture_output=True, text=True,
+                                       check=True).stdout)
+    assert facts["reboot_required"] == "yes"
+    assert facts["reboot_required_pkgs"] == "libc6 linux-image-amd64"

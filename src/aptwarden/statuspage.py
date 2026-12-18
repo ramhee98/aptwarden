@@ -623,6 +623,23 @@ def _attention(items: list[tuple[tuple[str, ...], str]]) -> str:
             + "</ul></div>")
 
 
+def reboot_required(rec: HostRecord) -> list[str] | None:
+    """The packages that asked for a reboot (possibly none named), or None when the
+    host's last scan found no pending reboot."""
+    facts = rec.summary.get("facts", {})
+    if facts.get("reboot_required") != "yes":
+        return None
+    return facts.get("reboot_required_pkgs", "").split()
+
+
+def _reboot_badge(rec: HostRecord) -> str:
+    pkgs = reboot_required(rec)
+    if pkgs is None:
+        return ""
+    title = ("requested by " + ", ".join(pkgs)) if pkgs else "a reboot is pending"
+    return f' <span class="badge warn" title="{_e(title)}">reboot</span>'
+
+
 def _counts(rec: HostRecord) -> dict[str, int]:
     fixable = [f for f in rec.findings if f.status == FindingStatus.FIXABLE]
     sev = Counter(f.severity for f in fixable)
@@ -702,10 +719,11 @@ def status_json(st: Status) -> dict:
                       "scanned_at": _utc(st.scanned_at[rec.host]),
                       "last_patch": patch.get("status"),
                       "last_patch_at": _utc(patch.get("started_at")),
-                      **_counts(rec), "needs_attention": attention[rec.host]})
+                      **_counts(rec), "needs_attention": attention[rec.host],
+                      "reboot_required": reboot_required(rec) is not None})
     hosts += [{"name": name, "scan_ok": None, "scanned_at": None, "last_patch": None,
                "last_patch_at": None, "fixable": 0, "critical": 0, "high": 0, "kev": 0,
-               "needs_attention": 0} for name in st.missing]
+               "needs_attention": 0, "reboot_required": None} for name in st.missing]
     total = Counter()
     for h in hosts[:len(st.records)]:
         total.update({k: h[k] for k in ("fixable", "critical", "high", "kev")})
@@ -713,6 +731,7 @@ def status_json(st: Status) -> dict:
             "hosts": len(st.records), "hosts_failing": sum(1 for _, e in st.records if e),
             "fixable": total["fixable"], "critical": total["critical"], "high": total["high"],
             "kev": total["kev"], "needs_attention": attention.total(),
+            "reboot_required": sum(1 for h in hosts if h["reboot_required"]),
             "not_scanned": len(st.missing), "aptwarden": __version__, "hosts_detail": hosts}
 
 
@@ -730,7 +749,7 @@ def render(cfg: Config, state: State, now: datetime | None = None,
         patch = st.last_patch[rec.host]
         total.update(hosts=1, errors=1 if error else 0, **c)
         status = ('<span class="badge bad">scan failed</span>' if error
-                  else '<span class="badge good">ok</span>')
+                  else '<span class="badge good">ok</span>') + _reboot_badge(rec)
         failing = bool(error) or patch.get("status") in ATTENTION_PATCH
         risk = (not failing, -c["kev"], -c["critical"], -c["high"], rec.host)
         rows.append((risk, f'<tr><td>{_host_link(rec.host)}</td>'

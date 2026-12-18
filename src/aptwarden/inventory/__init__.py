@@ -48,6 +48,9 @@ FACTS_SCRIPT = r"""
 echo "kernel=$(uname -r)"
 echo "virt=$(systemd-detect-virt 2>/dev/null || echo unknown)"
 if [ -e /run/reboot-required ]; then echo "reboot_required=yes"; else echo "reboot_required=no"; fi
+if [ -r /run/reboot-required.pkgs ]; then
+    echo "reboot_required_pkgs=$(sort -u /run/reboot-required.pkgs | head -n 50 | tr '\n' ' ')"
+fi
 uu=$(apt-config shell V APT::Periodic::Unattended-Upgrade 2>/dev/null)
 eval "$uu"
 echo "unattended_upgrade_periodic=${V:-0}"
@@ -115,6 +118,13 @@ def parse_facts(text: str) -> dict[str, str]:
         if sep:
             facts[key.strip()] = value.strip()
     return facts
+
+
+def reboot_packages(value: str) -> str:
+    """The packages that asked for a reboot (/run/reboot-required.pkgs, written by their
+    maintainer scripts), as package names only: anything else is dropped."""
+    names = [n for n in value.split() if _NAME.fullmatch(n) and ":" not in n]
+    return " ".join(sorted(set(names)))
 
 
 def parse_apt_suites(text: str, distro: str = "debian") -> list[str]:
@@ -229,6 +239,8 @@ def collect(transport: Transport) -> HostInventory:
         debian_version = transport.run(["cat", "/etc/debian_version"]).stdout.strip()
         facts_result = transport.run(["sh", "-c", FACTS_SCRIPT])
         facts = parse_facts(facts_result.stdout) if facts_result.ok else {}
+        if "reboot_required_pkgs" in facts:
+            facts["reboot_required_pkgs"] = reboot_packages(facts["reboot_required_pkgs"])
         targets = transport.run(["apt-get", "indextargets", f"--format={APT_TARGETS_FORMAT}"])
         suites = parse_apt_suites(targets.stdout, distro) if targets.ok else []
         if unreadable := unreadable_sources(targets.stderr):

@@ -3,6 +3,18 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Status page
+
+- **A pending reboot shows in the hosts table.** "⚠ reboot required" was only in the
+  collapsed host details. The hosts table now has a `reboot` badge next to the scan
+  status; hovering it names the packages that asked for the reboot
+  (`/run/reboot-required.pkgs`), which the host note, the report and mails name too
+  (`reboot required by libc6, linux-image-amd64`). `status.json` gets
+  `reboot_required` per host (`true`/`false`, `null` before the first scan) and the
+  number of such hosts at the top. Neither is in **Needs attention**.
+
 ## 0.11.2 (2026-12-18)
 
 ### Upgrade notes

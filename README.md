@@ -1047,7 +1047,9 @@ findings after patching (see [Patching](#patching)). It contains:
 
 - totals, then a **Needs attention** block right below them (see below)
 - a table of all hosts (modes, fixable, critical, high, KEV, last scan, last patch run
-  that ran; a skip because a dependency failed does not count),
+  that ran; a skip because a dependency failed does not count), with a `reboot` badge
+  next to the scan status while the host's last scan found a pending reboot
+  (`/run/reboot-required`); hovering it names the packages that asked for it,
   sorted by risk: hosts with errors first (failed scan, or a last patch run listed
   below), then by the number of fixable known exploited, critical and high
   vulnerabilities, then by name
@@ -1162,11 +1164,11 @@ vulnerability texts or addresses.
 ```json
 {"generated_at": "2026-11-02T06:00:12Z", "last_run": "20261102T060001Z-3f9a",
  "hosts": 7, "hosts_failing": 0, "fixable": 12, "critical": 0, "high": 3, "kev": 0,
- "needs_attention": 0, "not_scanned": 0, "aptwarden": "0.11.2",
+ "needs_attention": 0, "not_scanned": 0, "reboot_required": 1, "aptwarden": "0.11.2",
  "hosts_detail": [{"name": "web01", "scan_ok": true, "scanned_at": "2026-11-02T06:00:05Z",
                    "last_patch": "patched", "last_patch_at": "2026-10-30T02:00:41Z",
                    "fixable": 2, "critical": 0, "high": 1, "kev": 0,
-                   "needs_attention": 0}]}
+                   "needs_attention": 0, "reboot_required": true}]}
 ```
 
 - Times are UTC in ISO 8601.
@@ -1176,6 +1178,10 @@ vulnerability texts or addresses.
   grouped, so existing monitoring rules keep working. Per host, it is the number of
   problems that host has.
 - `scan_ok` is `false` when the latest scan failed and `null` before the first one.
+- `reboot_required` is `true` while the host's last successful scan found a pending
+  reboot, `null` before the first scan; at the top it counts these hosts. It is not a
+  problem in **Needs attention**: with `reboot: never` a pending reboot after a kernel or
+  libc update is normal until someone reboots the host.
 
 The publish unit pushes it together with the page.
 

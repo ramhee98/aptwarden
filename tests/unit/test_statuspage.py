@@ -34,7 +34,10 @@ def seed(state: State):
     ]
     state.save_host("r1", HostRecord("r1", "web01", "192.0.2.10", True, None,
                                      {"debian_version": "13.1", "codename": "trixie",
-                                      "package_count": 249}, ["reboot required"],
+                                      "package_count": 249,
+                                      "facts": {"reboot_required": "yes",
+                                                "reboot_required_pkgs": "libc6"}},
+                                     ["reboot required by libc6"],
                                      "2026-10-23T06:00:00+00:00", findings))
     state.save_host("r1", HostRecord("r1", "db01", "192.0.2.20", False, "ssh: timed out", {}, [],
                                      "2026-10-23T06:00:00+00:00"))
@@ -82,7 +85,10 @@ def test_render(make_config, tmp_path):
     # versions in the history, each kept on one line
     assert '<span class="pkg">openssl <code>3.5.1-1 → 3.5.4-1</code></span>' in page
     assert "tag v2026.10.23 rejected: unsigned" in page
-    assert "reboot required" in page
+    assert "reboot required by libc6" in page  # in the host's details
+    # and in the hosts table, next to the scan status
+    assert ('<span class="badge good">ok</span> <span class="badge warn" '
+            'title="requested by libc6">reboot</span>') in page
     assert "https://security-tracker.debian.org/tracker/CVE-2026-24061" in page
     assert "CVE-2026-3" in page  # not fixable, above the threshold
     # modes and policy, with where they come from
@@ -491,13 +497,15 @@ def test_status_json(make_config):
     assert {k: v for k, v in data.items() if k not in ("hosts_detail", "aptwarden",
                                                          "generated_at")} == {
         "last_run": "r1", "hosts": 4, "hosts_failing": 1, "fixable": 2, "critical": 1,
-        "high": 1, "kev": 1, "needs_attention": 4, "not_scanned": 1}
+        "high": 1, "kev": 1, "needs_attention": 4, "not_scanned": 1, "reboot_required": 1}
     by_name = {h["name"]: h for h in data["hosts_detail"]}
     assert by_name["web01"] == {
         "name": "web01", "scan_ok": True, "scanned_at": "2026-10-23T06:00:00Z",
         "last_patch": "rolled-back", "last_patch_at": "2026-10-23T02:00:00Z", "fixable": 2,
-        "critical": 1, "high": 1, "kev": 1, "needs_attention": 1}
+        "critical": 1, "high": 1, "kev": 1, "needs_attention": 1, "reboot_required": True}
     assert by_name["db01"]["scan_ok"] is False
+    assert by_name["mail01"]["reboot_required"] is False
+    assert by_name["new01"]["reboot_required"] is None
     assert by_name["mail01"]["last_patch"] == "needs-manual-rollback"
     assert by_name["mail01"]["needs_attention"] == 1
     assert by_name["app01"]["needs_attention"] == 1  # repeated aborts
