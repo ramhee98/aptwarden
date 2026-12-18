@@ -14,7 +14,7 @@ from aptwarden.runner import Runner, RunReport, _PatchLock, order_by_dependencie
 from aptwarden.snapshot import GuestIdentity, SnapshotError, SnapshotRef, snapshot_name
 from aptwarden.snapshot.proxmox import ProxmoxClient, ProxmoxSnapshots
 from aptwarden.sources import SourceStatus
-from aptwarden.state import HostRecord
+from aptwarden.state import HostRecord, utcnow
 from tests.unit.test_patch_runner import (
     FakeProvider,
     ScriptedTransport,
@@ -75,15 +75,27 @@ def patch_setup(cfg, monkeypatch):
                     patch_runner=PatchRunner(None, [], sleep=lambda s: None))
     runner._patch_runner.state = runner.state
 
+    def open_findings():
+        """CVE-2026-1 is open until openssl reaches 3.5.4-1."""
+        return [] if h.installed["openssl"] >= "3.5.4-1" else [finding()]
+
     def fake_report(run, hosts, force, enforce_pins=True):
         run.sources = [SourceStatus("debian_tracker")]
         for host in hosts:
-            run.hosts.append(HostRecord(run.run_id, host.name, "192.0.2.10", True, None, {},
-                                        [], "now", [finding()]))
+            record = HostRecord(run.run_id, host.name, "192.0.2.10", True, None, {},
+                                [], utcnow(), open_findings())
+            runner.state.save_host(run.run_id, record)
+            run.hosts.append(record)
             run.inventories[host.name] = inventory(h)
         run.status = "ok"
 
+    def fake_scan(run, hosts, enforce_pins):  # the scan after patching
+        inv = inventory(h)
+        inv.collected_at = utcnow()
+        return {host.name: inv for host in hosts}, {host.name: open_findings() for host in hosts}
+
     monkeypatch.setattr(runner, "_report", fake_report)
+    monkeypatch.setattr(runner, "_scan", fake_scan)
     return runner, h, sent
 
 
@@ -95,10 +107,10 @@ def test_patch_run_end_to_end(make_config, monkeypatch):
     assert by_host["web01"].status == "patched"
     assert by_host["db01"].status == "skipped"
     assert run.status == "ok"
-    # the scan part alerts the new critical finding once, then the patch summary
-    assert [m.kind for m in sent] == ["alert", "summary"]
-    assert "critical/KEV/blocked" in sent[0].subject
-    assert "web01: patched" in sent[1].body and "openssl 3.5.1-1 -> 3.5.7-1" in sent[1].body
+    # the new critical finding was fixed by the run: the scan after patching no longer
+    # has it, so only the patch summary goes out
+    assert [m.kind for m in sent] == ["summary"]
+    assert "web01: patched" in sent[0].body and "openssl 3.5.1-1 -> 3.5.7-1" in sent[0].body
 
     # second run: nothing left, nothing to report
     sent.clear()
@@ -117,7 +129,8 @@ def test_patch_run_end_to_end(make_config, monkeypatch):
     assert run.status == "partial"
     assert [m.kind for m in sent] == ["alert", "summary"]
     assert "patching: web01 rolled-back" in sent[0].subject
-    assert "CVE-2026-1" not in sent[0].subject  # the finding itself was alerted before
+    # still open after the rollback: alerted along with it
+    assert "1 critical/KEV/blocked" in sent[0].subject
     runner.close()
 
 
@@ -181,6 +194,67 @@ def test_patch_digest_goes_into_the_next_report(make_config, monkeypatch):
     [summary] = sent
     assert summary.kind == "summary"
     assert "Patch runs since" not in summary.body and "patched" not in summary.subject
+    runner.close()
+
+
+def test_patched_hosts_are_scanned_again(make_config, monkeypatch):
+    """The run's record of a patched host is the scan after patching, so the status
+    page does not show the fixed vulnerabilities until the next report."""
+    cfg = cfg_with(make_config)
+    runner, h, sent = patch_setup(cfg, monkeypatch)
+    run = runner.patch(cfg.hosts, ignore_window=True)
+    assert {p.host: p.status for p in run.patches}["web01"] == "patched"
+    latest = runner.state.latest("web01")
+    assert latest.run_id == run.run_id and latest.findings == []
+    assert [r.findings for r in run.hosts] == [[]]
+    assert runner.state.db.execute("SELECT count(*) FROM host_results WHERE run_id = ?",
+                                   (run.run_id,)).fetchone()[0] == 1
+    page = json.loads((cfg.state_dir / "www" / "status.json").read_text())
+    [web01] = [x for x in page["hosts_detail"] if x["name"] == "web01"]
+    assert web01["fixable"] == 0 and web01["last_patch"] == "patched"
+    runner.close()
+
+
+def test_only_changed_hosts_are_scanned_again(make_config, monkeypatch):
+    cfg = cfg_with(make_config)
+    runner, h, sent = patch_setup(cfg, monkeypatch)
+    scans = []
+    real_scan = runner._scan
+    monkeypatch.setattr(runner, "_scan", lambda run, hosts, enforce_pins: (
+        scans.append([x.name for x in hosts]) or real_scan(run, hosts, enforce_pins)))
+    runner.patch(cfg.hosts, dry_run=True)
+    h.healthy = False  # aborts before changing anything
+    runner.patch(cfg.hosts, ignore_window=True)
+    assert scans == []
+    h.healthy, h.healthy_after_install = True, False  # rolled back: scanned again
+    run = runner.patch(cfg.hosts, ignore_window=True)
+    assert {p.host: p.status for p in run.patches}["web01"] == "rolled-back"
+    assert scans == [["web01"]]
+    assert [f.vuln_id for f in runner.state.latest("web01").findings] == ["CVE-2026-1"]
+    runner.close()
+
+
+def test_a_failed_scan_after_patching_keeps_the_one_before(make_config, monkeypatch):
+    cfg = cfg_with(make_config)
+    runner, h, sent = patch_setup(cfg, monkeypatch)
+    monkeypatch.setattr(runner, "_scan", lambda run, hosts, enforce_pins: (
+        {x.name: OSError("connection refused") for x in hosts}, {}))
+    run = runner.patch(cfg.hosts, ignore_window=True)
+    assert {p.host: p.status for p in run.patches}["web01"] == "patched"
+    assert run.status == "ok"
+    assert ("web01: scan after patching failed, its findings are from before patching "
+            "until the next report: connection refused") in run.notes
+    latest = runner.state.latest("web01")
+    assert latest.ok and [f.vuln_id for f in latest.findings] == ["CVE-2026-1"]
+
+    def crash(run, hosts, enforce_pins):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(runner, "_scan", crash)
+    h.installed = {"openssl": "3.5.1-1", "libssl3t64:amd64": "3.5.1-1"}
+    run = runner.patch(cfg.hosts, ignore_window=True)
+    assert {p.host: p.status for p in run.patches}["web01"] == "patched"
+    assert any("scan after patching failed" in n and "boom" in n for n in run.notes)
     runner.close()
 
 

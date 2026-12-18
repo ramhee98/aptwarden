@@ -32,6 +32,19 @@ def test_save_and_load_latest(tmp_path):
     assert st.latest("other") is None
 
 
+def test_save_host_replaces_the_runs_record(tmp_path):
+    st = State(tmp_path / "state.db")
+    st.start_run("r1", "patch")
+    st.save_host("r1", record("r1", findings=[finding("CVE-1"), finding("CVE-2")]))
+    st.save_host("r1", record("r1", findings=[finding("CVE-2")],
+                              scanned_at="2026-10-22T10:20:00+00:00"), replace=True)
+    latest = st.latest("web01")
+    assert latest.scanned_at == "2026-10-22T10:20:00+00:00"
+    assert [f.vuln_id for f in latest.findings] == ["CVE-2"]
+    assert st.db.execute("SELECT count(*) FROM findings").fetchone()[0] == 1
+    st.close()
+
+
 def test_mark_seen_keeps_first_seen(tmp_path):
     st = State(tmp_path / "state.db")
     a = [finding()]

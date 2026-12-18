@@ -3,6 +3,25 @@
 Release notes for aptwarden. Versions before 0.4.0 are described in their release
 commits.
 
+## Unreleased
+
+### Fixes
+
+- **The status page shows patched hosts as patched.** A patch run scans its hosts
+  before patching and stored that scan as the host's latest, so until the 06:00 report
+  the page still listed the vulnerabilities the run had just fixed (fixable counts,
+  "Fixable now", and "would patch" naming the packages just installed), while the
+  mail and the patch history said `patched`. Hosts whose packages the run may have
+  changed (`patched`, `rolled-back`, `needs-manual-rollback`, `failed`,
+  `rollback-failed`) are now scanned again at the end of the run, and that scan
+  replaces the one before patching. If it fails, the scan before patching is kept and
+  the run notes why.
+- **No alert for a vulnerability the run fixed.** With `patch_summary: immediate` the
+  patch run alerted new critical/KEV findings from the scan before patching, even when
+  it then fixed them; it now alerts only those still open after patching. In the next
+  report summary, vulnerabilities fixed by a patch run are no longer listed under
+  "Resolved since the last scan"; "Patch runs since the last summary" lists them.
+
 ## 0.11.1 (2026-12-01)
 
 ### Upgrade notes

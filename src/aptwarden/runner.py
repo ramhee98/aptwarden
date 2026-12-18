@@ -24,6 +24,7 @@ from aptwarden.notify import Dispatcher, HostChanges, Notifier
 from aptwarden.patch import window
 from aptwarden.patch.runner import (
     ALERT_STATUSES,
+    CHANGED_STATUSES,
     NEEDS_SNAPSHOT_STATUSES,
     HostPatchResult,
     PatchRunner,
@@ -229,6 +230,37 @@ class Runner:
             if not s.ok:
                 log.error("source unavailable", extra={"source": s.name, "error": s.message})
 
+        collected, findings = self._scan(run, hosts, enforce_pins)
+        run.inventories = {n: r for n, r in collected.items() if isinstance(r, HostInventory)}
+        if self.cvss is not None and self.cvss.pending:
+            run.notes.append(f"{self.cvss.pending} CVEs still waiting for a CVSS lookup "
+                             "(NVD rate limit, continues next run; an NVD API key speeds this up)")
+
+        by_name = {h.name: h for h in hosts}
+        for name, result in collected.items():
+            run.changes[name] = self._changes(name, None if isinstance(result, Exception)
+                                              else findings[name])
+            if isinstance(result, Exception):
+                log.error("host failed", extra={"host": name, "error": str(result)})
+            record = self._record(run, by_name[name], result, findings.get(name))
+            self.state.save_host(run.run_id, record)
+            run.hosts.append(record)
+
+        failed_hosts = sum(1 for h in run.hosts if not h.ok)
+        if not run.data_available or (run.hosts and failed_hosts == len(run.hosts)):
+            run.status = "failed"
+        elif failed_hosts or any(not s.ok for s in run.sources):
+            run.status = "partial"
+        else:
+            run.status = "ok"
+        log.info("run finished", extra={"status": run.status, "hosts": len(run.hosts),
+                                        "failed_hosts": failed_hosts})
+
+    def _scan(self, run: RunReport, hosts: list[HostConfig], enforce_pins: bool
+              ) -> tuple[dict[str, HostInventory | Exception], dict[str, list[Finding]]]:
+        """Inventory and match ``hosts`` against the sources refreshed for ``run``:
+        per host its inventory or the error that makes it a failed scan, and the
+        findings of each host scanned."""
         collected = self.collect(hosts, enforce_pins)
         for name, result in collected.items():
             if isinstance(result, HostInventory) and not self.covering_sources(result):
@@ -236,7 +268,6 @@ class Runner:
                 collected[name] = inventory.InventoryError(
                     f"no vulnerability source covers {result.release_label()}")
         inventories = [v for v in collected.values() if isinstance(v, HostInventory)]
-        run.inventories = {inv.host: inv for inv in inventories}
 
         # Live sources (OSV) update the status object returned by refresh() while
         # matching, so run.sources reflects query failures too.
@@ -253,7 +284,6 @@ class Runner:
                         f"no vulnerability data for {inv.release_label()}: "
                         + "; ".join(f"{n}: {failed_live[n] or 'failed'}" for n in covering))
                     inventories.remove(inv)
-                    del run.inventories[inv.host]
 
         findings = {
             inv.host: merge([(prio, res.get(inv.host, [])) for prio, res in per_source])
@@ -267,39 +297,19 @@ class Runner:
                 mark_missing_sources(findings[inv.host], inv.apt_suites(),
                                      lambda src, rel=inv.codename: tracker.repositories(src, rel))
         enrich(findings, self.cvss, self.kev, {inv.host: inv.distro for inv in inventories})
-        if self.cvss is not None and self.cvss.pending:
-            run.notes.append(f"{self.cvss.pending} CVEs still waiting for a CVSS lookup "
-                             "(NVD rate limit, continues next run; an NVD API key speeds this up)")
+        return collected, findings
 
-        by_name = {h.name: h for h in hosts}
-        for name, result in collected.items():
-            h = by_name[name]
-            run.changes[name] = self._changes(name, None if isinstance(result, Exception)
-                                              else findings[name])
-            if isinstance(result, Exception):
-                record = HostRecord(run.run_id, name, h.address, False, str(result), {}, [],
-                                    utcnow())
-                log.error("host failed", extra={"host": name, "error": str(result)})
-            else:
-                warnings = [w for src in self.sources
-                            for w in getattr(src, "host_warnings", {}).get(name, [])]
-                self.state.mark_seen(name, findings[name])
-                record = HostRecord(run.run_id, name, h.address, True, None, result.summary(),
-                                    warnings + host_notes(result, findings[name]),
-                                    result.collected_at,
-                                    findings[name])
-            self.state.save_host(run.run_id, record)
-            run.hosts.append(record)
-
-        failed_hosts = sum(1 for h in run.hosts if not h.ok)
-        if not run.data_available or (run.hosts and failed_hosts == len(run.hosts)):
-            run.status = "failed"
-        elif failed_hosts or any(not s.ok for s in run.sources):
-            run.status = "partial"
-        else:
-            run.status = "ok"
-        log.info("run finished", extra={"status": run.status, "hosts": len(run.hosts),
-                                        "failed_hosts": failed_hosts})
+    def _record(self, run: RunReport, h: HostConfig, result: HostInventory | Exception,
+                findings: list[Finding] | None) -> HostRecord:
+        if isinstance(result, Exception):
+            return HostRecord(run.run_id, h.name, h.address, False, str(result), {}, [],
+                              utcnow())
+        warnings = [w for src in self.sources
+                    for w in getattr(src, "host_warnings", {}).get(h.name, [])]
+        self.state.mark_seen(h.name, findings)
+        return HostRecord(run.run_id, h.name, h.address, True, None, result.summary(),
+                          warnings + host_notes(result, findings), result.collected_at,
+                          findings)
 
     def _changes(self, host: str, findings: list[Finding] | None) -> HostChanges:
         """Compare with the stored history. ``findings`` is None if the scan failed.
@@ -406,12 +416,39 @@ class Runner:
                 if self._transports is None:
                     factory.cleanup()
             if not dry_run:
+                self._rescan(run, [h for h in ordered if h.name in done
+                                   and done[h.name].status in CHANGED_STATUSES])
                 run.notes += self.cleanup_snapshots(eligible)
         finally:
             if lock:
                 lock.release()
         if any(p.status in FAILED_DEPENDENCY for p in run.patches) and run.status == "ok":
             run.status = "partial"
+
+    def _rescan(self, run: RunReport, hosts: list[HostConfig]) -> None:
+        """Scan the hosts whose packages the run may have changed once more, so their
+        record of this run (status page, alerts, the next report's comparison) shows
+        them after patching, not before. A failed scan keeps the one before."""
+        if not hosts:
+            return
+        log.info("scan after patching", extra={"hosts": len(hosts)})
+        try:
+            collected, findings = self._scan(run, hosts, enforce_pins=True)
+        except Exception as e:  # noqa: BLE001 - the patching is done, keep its results
+            log.exception("scan after patching crashed")
+            collected = dict.fromkeys((h.name for h in hosts), e)
+        for h in hosts:
+            result = collected[h.name]
+            if isinstance(result, Exception):
+                log.warning("scan after patching failed",
+                            extra={"host": h.name, "error": str(result)})
+                run.notes.append(f"{h.name}: scan after patching failed, its findings are "
+                                 f"from before patching until the next report: {result}")
+                continue
+            record = self._record(run, h, result, findings[h.name])
+            self.state.save_host(run.run_id, record, replace=True)
+            run.hosts = [record if r.host == h.name else r for r in run.hosts]
+            run.inventories[h.name] = result
 
     def _patch_host(self, run: RunReport, h: HostConfig, runner: PatchRunner,
                     factory: TransportFactory, dry_run: bool) -> HostPatchResult:

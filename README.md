@@ -476,6 +476,12 @@ The result is one of these statuses:
 | `aborted` | stopped before any change; the run exits with 1 | mail only if the reason is new |
 | `nothing-to-do`, `skipped`, `dry-run` | nothing changed | no |
 
+After the last host, the hosts whose packages the run may have changed (every status
+above with an alert, and `patched`) are scanned once more. Their findings on the status
+page, the alerts of the run and the next report's "new" and "resolved" come from that
+scan, not from the one before patching. If it fails, the scan before patching is kept
+until the next report and the run notes why.
+
 A rollback discards everything written after the snapshot, e.g. received mail or
 database writes. The window is minutes, but for mail and database hosts consider
 `rollback: manual`.
@@ -989,8 +995,9 @@ Mails from patch runs:
   (`notify.patch_summary: digest`) collected into the next report summary, under
   **Patch runs since the last summary**, with the count in its subject. With
   `patch_summary: immediate` each patch run that did something sends its own mail
-  instead, which means one mail per maintenance window, and the scan before each patch
-  run also alerts new critical/KEV findings and reminders for its hosts.
+  instead, which means one mail per maintenance window, and the patch run also alerts
+  new critical/KEV findings and reminders for its hosts: those still open after
+  patching.
 
 Quiet hours cause no mail.
 
@@ -1035,7 +1042,8 @@ for bad package updates.
 ## Status page
 
 After every `report` and `patch` run, aptwarden writes a static, read-only HTML page:
-`/var/lib/aptwarden/www/index.html` by default. It contains:
+`/var/lib/aptwarden/www/index.html` by default. A host a patch run changed shows its
+findings after patching (see [Patching](#patching)). It contains:
 
 - totals, then a **Needs attention** block right below them (see below)
 - a table of all hosts (modes, fixable, critical, high, KEV, last scan, last patch run

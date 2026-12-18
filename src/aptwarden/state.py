@@ -126,8 +126,14 @@ class State:
                 (utcnow(), status, json.dumps(data), run_id),
             )
 
-    def save_host(self, run_id: str, record: HostRecord) -> None:
+    def save_host(self, run_id: str, record: HostRecord, replace: bool = False) -> None:
+        """``replace`` overwrites the host's record of this run (the scan after patching
+        replaces the one before)."""
         with self.db:
+            if replace:
+                for table in ("findings", "host_results"):
+                    self.db.execute(f"DELETE FROM {table} WHERE run_id = ? AND host = ?",
+                                    (run_id, record.host))
             self.db.execute(
                 "INSERT INTO host_results VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (run_id, record.host, record.address, int(record.ok), record.error,
